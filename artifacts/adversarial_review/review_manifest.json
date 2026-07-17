@@ -1,0 +1,262 @@
+[
+  {
+    "round": 1,
+    "title": "PID微分方向",
+    "layer": "控制",
+    "before": "升温1 K时D=-0.999，反而卸载制冷",
+    "after": "D>0，EEV增开且HGBP保持关闭",
+    "test": "test_rising_temperature_derivative_increases_cooling_demand",
+    "status": "PASS",
+    "image": "round_01.png"
+  },
+  {
+    "round": 2,
+    "title": "非有限控制输入",
+    "layer": "控制/安全",
+    "before": "NaN比较为假，存在保护旁路",
+    "after": "控制入口fail-fast；传感器故障立即跳机",
+    "test": "test_nonfinite_inputs_fail_fast_across_control_entry_points",
+    "status": "PASS",
+    "image": "round_02.png"
+  },
+  {
+    "round": 3,
+    "title": "保护延时抖动",
+    "layer": "控制/安全",
+    "before": "预警带轻微抖动会把累计清零",
+    "after": "预警带保持累计，真正恢复才清零",
+    "test": "test_low_flow_timer_survives_warning_band_jitter",
+    "status": "PASS",
+    "image": "round_03.png"
+  },
+  {
+    "round": 4,
+    "title": "PID抗饱和",
+    "layer": "控制",
+    "before": "普通一阶跟随也被冻结积分",
+    "after": "仅硬限幅、真实速率限幅或锁定冻结",
+    "test": "test_normal_first_order_following_does_not_freeze_integral",
+    "status": "PASS",
+    "image": "round_04.png"
+  },
+  {
+    "round": 5,
+    "title": "保护锁存可观测",
+    "layer": "控制/安全",
+    "before": "原始报警消失后锁存阶段无状态标识",
+    "after": "全清除延时持续输出protection_latched",
+    "test": "test_latched_alarm_remains_visible_after_raw_alarm_clears",
+    "status": "PASS",
+    "image": "round_05.png"
+  },
+  {
+    "round": 6,
+    "title": "阀泄漏开度",
+    "layer": "部件",
+    "before": "满开有效面积=1+leak，超过Cv",
+    "after": "leak+(1-leak)×opening，满开恰为Cv",
+    "test": "test_valve_leakage_interpolates_to_but_never_above_full_cv",
+    "status": "PASS",
+    "image": "round_06.png"
+  },
+  {
+    "round": 7,
+    "title": "压缩机输入域",
+    "layer": "部件",
+    "before": "超额转速可产生>100%排量；反压比未拒绝",
+    "after": "转速夹[0,1]且反压比/非有限输入拒绝",
+    "test": "test_compressor_clamps_speed_fraction_to_closed_unit_interval",
+    "status": "PASS",
+    "image": "round_07.png"
+  },
+  {
+    "round": 8,
+    "title": "泵输入域",
+    "layer": "部件",
+    "before": "负阻力/负密度被静默钳制",
+    "after": "非物理输入结构化失败，零转速严格零流量",
+    "test": "test_pump_rejects_invalid_density_resistance_and_speed",
+    "status": "PASS",
+    "image": "round_08.png"
+  },
+  {
+    "round": 9,
+    "title": "区段比例有限性",
+    "layer": "移动边界",
+    "before": "NaN区段可穿过归一化",
+    "after": "所有区段与最小比例先做finite门禁",
+    "test": "test_zone_normalization_rejects_non_finite_values_and_minimum",
+    "status": "PASS",
+    "image": "round_09.png"
+  },
+  {
+    "round": 10,
+    "title": "质量矩阵病态",
+    "layer": "移动边界",
+    "before": "奇异矩阵退化lstsq并可能产生巨大导数",
+    "after": "无量纲缩放+rank/condition/residual硬门禁",
+    "test": "test_rank_deficient_mass_matrix_fails_structurally",
+    "status": "PASS",
+    "image": "round_10.png"
+  },
+  {
+    "round": 11,
+    "title": "运行压力锚点",
+    "layer": "配置",
+    "before": "初态可落在高低压保护包络之外",
+    "after": "运行高低压锚点必须严格位于跳机阈值内",
+    "test": "test_round_11_running_pressure_anchors_must_be_inside_trip_envelope",
+    "status": "PASS",
+    "image": "round_11.png"
+  },
+  {
+    "round": 12,
+    "title": "启停迟滞与死区",
+    "layer": "配置/控制",
+    "before": "启停阈值可落入死区，造成逻辑歧义",
+    "after": "启停阈值必须严格位于死区两侧",
+    "test": "test_round_12_compressor_hysteresis_must_be_outside_deadband",
+    "status": "PASS",
+    "image": "round_12.png"
+  },
+  {
+    "round": 13,
+    "title": "默认运行时长",
+    "layer": "交付性能",
+    "before": "默认3600 s进入已知长阻塞路径",
+    "after": "默认改为已验证180 s演示档",
+    "test": "test_round_13_default_duration_is_the_verified_180_second_demo",
+    "status": "PASS",
+    "image": "round_13.png"
+  },
+  {
+    "round": 14,
+    "title": "求解器假成功",
+    "layer": "数值",
+    "before": "success=True但未到终点也被接纳",
+    "after": "终点未到自动转Radau",
+    "test": "test_round_14_success_without_reaching_endpoint_retries_radau",
+    "status": "PASS",
+    "image": "round_14.png"
+  },
+  {
+    "round": 15,
+    "title": "非有限终态",
+    "layer": "数值",
+    "before": "success=True+NaN终态绕过重试",
+    "after": "终态finite与形状门禁，失败双求解器",
+    "test": "test_round_15_nonfinite_solver_state_is_not_accepted_as_success",
+    "status": "PASS",
+    "image": "round_15.png"
+  },
+  {
+    "round": 16,
+    "title": "失败时刻",
+    "layer": "数值/诊断",
+    "before": "RHS在0.6 s失败却报告段起点0 s",
+    "after": "记录最后RHS评估时刻0.6 s",
+    "test": "test_round_16_rhs_failure_reports_last_evaluated_time",
+    "status": "PASS",
+    "image": "round_16.png"
+  },
+  {
+    "round": 17,
+    "title": "输出采样网格",
+    "layer": "数值/KPI",
+    "before": "控制周期5 s时1 s输出请求仅存0/5/10",
+    "after": "t_eval生成精确请求网格",
+    "test": "test_round_17_output_period_creates_the_requested_grid",
+    "status": "PASS",
+    "image": "round_17.png"
+  },
+  {
+    "round": 18,
+    "title": "冷却液物性一致性",
+    "layer": "液路/能量",
+    "before": "CoolProp成功仍用fallback密度/比热改变轨迹",
+    "after": "固定实际初始液体质量并使用真实h/cp",
+    "test": "test_round_18_successful_coolprop_path_does_not_use_fallback_rho_or_cp",
+    "status": "PASS",
+    "image": "round_18.png"
+  },
+  {
+    "round": 19,
+    "title": "蒸发器第二定律",
+    "layer": "热力学",
+    "before": "循环焓差覆盖UA热流，可能逆温差吸热",
+    "after": "保留UA方向并同时受循环与配置容量约束",
+    "test": "test_round_19_evaporator_heat_respects_direction_and_capacity",
+    "status": "PASS",
+    "image": "round_19.png"
+  },
+  {
+    "round": 20,
+    "title": "冷凝流量指数",
+    "layer": "换热",
+    "before": "公开flow_exponent对冷凝结果完全无影响",
+    "after": "外部流量比按指数缩放散热UA",
+    "test": "test_round_20_condenser_external_flow_parameter_changes_rejection",
+    "status": "PASS",
+    "image": "round_20.png"
+  },
+  {
+    "round": 21,
+    "title": "投影与初态透明度",
+    "layer": "守恒/初始化",
+    "before": "投影后漂亮残差掩盖投影前误差和初态松弛",
+    "after": "独立输出投影前M/U误差、修正范数和初态导数",
+    "test": "test_round_21_projection_and_initialization_are_independently_observable",
+    "status": "PASS",
+    "image": "round_21.png"
+  },
+  {
+    "round": 22,
+    "title": "轨迹完成≠目标达成",
+    "layer": "网页/报告",
+    "before": "4 s启动未降到设定值仍显示完成",
+    "after": "轨迹、目标、保护、数值质量四维判定",
+    "test": "test_startup_goal_is_not_conflated_with_trajectory_completion",
+    "status": "PASS",
+    "image": "round_22.png"
+  },
+  {
+    "round": 23,
+    "title": "数值质量否决",
+    "layer": "网页/报告",
+    "before": "1%守恒误差仍可能给出正常工程结论",
+    "after": "质量/能量/充注及投影误差独立降级",
+    "test": "test_numerical_quality_failure_downgrades_report",
+    "status": "PASS",
+    "image": "round_23.png"
+  },
+  {
+    "round": 24,
+    "title": "保护禁用确认",
+    "layer": "网页/安全",
+    "before": "关闭保护后可直接运行且导出缺标记",
+    "after": "全局红色横幅、二次确认、manifest留痕",
+    "test": "test_global_protection_disable_is_visible_on_every_page_and_requires_confirmation",
+    "status": "PASS",
+    "image": "round_24.png"
+  },
+  {
+    "round": 25,
+    "title": "旧批次隔离",
+    "layer": "网页/状态",
+    "before": "切换场景后旧云图仍作为主体展示",
+    "after": "默认隐藏，明确确认后才显示旧批次",
+    "test": "test_scenario_switch_hides_old_batch_until_explicitly_confirmed",
+    "status": "PASS",
+    "image": "round_25.png"
+  },
+  {
+    "round": 26,
+    "title": "批次身份与可信矩阵",
+    "layer": "网页/复现",
+    "before": "截图缺场景/配置/运行身份，易错配",
+    "after": "固定显示run_id、UTC、配置哈希和四维状态",
+    "test": "test_result_page_shows_identity_and_four_independent_statuses",
+    "status": "PASS",
+    "image": "round_26.png"
+  }
+]

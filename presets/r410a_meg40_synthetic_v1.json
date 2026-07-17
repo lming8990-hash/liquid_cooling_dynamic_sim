@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "refrigerant": {
+    "name": "R410A",
+    "charge_kg": 1.5,
+    "low_line_volume_m3": 0.001,
+    "high_line_volume_m3": 0.0004,
+    "low_pressure_trip_pa": 250000.0,
+    "high_pressure_trip_pa": 4200000.0,
+    "equalization_conductance_kg_s_pa": 2e-9,
+    "running_initial_low_pressure_pa": 1000000.0,
+    "running_initial_high_pressure_pa": 2600000.0,
+    "maximum_evaporator_superheat_k": 150.0,
+    "maximum_condenser_subcool_k": 100.0,
+    "property_temperature_margin_k": 0.5
+  },
+  "coolant": {
+    "name": "INCOMP::MEG[0.40]",
+    "freeze_point_k": 249.15,
+    "reference_pressure_pa": 200000.0,
+    "fallback_density_kg_m3": 1050.0,
+    "fallback_cp_j_kg_k": 3600.0
+  },
+  "tank": {
+    "volume_m3": 0.02,
+    "ambient_ua_w_k": 4.0,
+    "initial_temperature_k": 303.15,
+    "setpoint_k": 293.15
+  },
+  "load": {
+    "rated_power_w": 4000.0,
+    "thermal_capacity_j_k": 180000.0,
+    "coolant_ua_w_k": 1600.0
+  },
+  "pump": {
+    "shutoff_head_m": 80.0,
+    "free_flow_m3_s": 0.0015,
+    "nominal_flow_m3_s": 0.00016666666666666666,
+    "speed_ratio": 1.0,
+    "system_resistance_pa_s2_m6": 29290000000000.0,
+    "flow_time_constant_s": 2.0,
+    "viscosity_resistance_exponent": 0.25
+  },
+  "evaporator": {
+    "refrigerant_volume_m3": 0.006,
+    "wall_capacity_j_k": 14000.0,
+    "ua_single_phase_w_k": 360.0,
+    "ua_two_phase_w_k": 1050.0,
+    "flow_exponent": 0.8,
+    "external_flow_ratio": 1.0,
+    "minimum_zone_fraction": 0.0001
+  },
+  "condenser": {
+    "refrigerant_volume_m3": 0.0018,
+    "wall_capacity_j_k": 22000.0,
+    "ua_single_phase_w_k": 630.0,
+    "ua_two_phase_w_k": 1350.0,
+    "flow_exponent": 0.8,
+    "external_flow_ratio": 1.0,
+    "minimum_zone_fraction": 0.0001
+  },
+  "compressor": {
+    "displacement_m3_rev": 0.000018,
+    "speed_rev_s": 50.0,
+    "volumetric_efficiency": 0.76,
+    "isentropic_efficiency": 0.68,
+    "mechanical_efficiency": 0.92,
+    "speed_ramp_s": 8.0,
+    "maximum_evaporator_capacity_multiplier": 1.5
+  },
+  "valves": {
+    "eev_flow_coefficient": 8e-7,
+    "hot_gas_flow_coefficient": 4e-8,
+    "leakage_fraction": 0.002,
+    "actuator_time_constant_s": 4.0,
+    "maximum_rate_per_s": 0.12
+  },
+  "controller": {
+    "kp_per_k": 0.28,
+    "ki_per_k_s": 0.0035,
+    "kd_s_per_k": 1.5,
+    "derivative_filter_s": 8.0,
+    "deadband_k": 0.1,
+    "compressor_start_error_k": 0.35,
+    "compressor_stop_error_k": -0.15,
+    "min_on_s": 180.0,
+    "min_off_s": 300.0,
+    "control_period_s": 1.0,
+    "heater_max_w": 1200.0
+  },
+  "protection": {
+    "enabled": true,
+    "flow_warning_ratio": 0.7,
+    "flow_trip_ratio": 0.55,
+    "flow_trip_delay_s": 5.0,
+    "freeze_warning_margin_k": 3.0,
+    "freeze_trip_margin_k": 1.0,
+    "freeze_trip_delay_s": 10.0,
+    "restart_clear_delay_s": 30.0
+  },
+  "solver": {
+    "duration_s": 180.0,
+    "output_period_s": 2.0,
+    "rtol": 1e-7,
+    "atol": 1e-9,
+    "max_step_s": 2.0,
+    "method": "BDF",
+    "retry_method": "Radau"
+  },
+  "ambient_temperature_k": 303.15
+}
