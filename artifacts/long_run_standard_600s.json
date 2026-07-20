@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "overall_passed": false,
+  "numerical_conservation_passed": true,
+  "startup_goal_required": true,
+  "startup_goal_passed": false,
+  "protection_passed": true,
+  "performance_passed": null,
+  "checks": {
+    "numerical_and_physical": {
+      "solver_success": true,
+      "summary_completed": true,
+      "requested_endpoint_reached": true,
+      "real_stiff_integration_used": true,
+      "no_steady_initializer_or_analytic_hold": true,
+      "core_fields_finite": true,
+      "positive_ordered_states": true,
+      "zone_fractions_valid": true,
+      "no_trip_or_model_limit": true,
+      "final_mass_drift_le_0_01_percent": true,
+      "maximum_saved_mass_drift_le_0_01_percent": true,
+      "energy_residual_le_0_2_percent": true,
+      "configured_charge_error_le_0_02_percent": true,
+      "preprojection_mass_error_le_0_02_percent": true,
+      "preprojection_energy_error_le_0_2_percent": true,
+      "projection_correction_norm_le_0_01": true,
+      "report_numerical_quality_passed": true
+    },
+    "scenario": {
+      "startup_goal_reached": false,
+      "protection_observation_passed": true
+    },
+    "performance": {
+      "wall_time_limit_applied": false,
+      "wall_time_within_limit": null
+    }
+  },
+  "run": {
+    "preset_id": "r410a_meg40_synthetic_v1",
+    "scenario_id": "startup_cooldown",
+    "requested_duration_s": 600.0,
+    "end_time_s": 600.0,
+    "wall_s": 34.3730667000018,
+    "wall_limit_s": null,
+    "method": "BDF",
+    "fallback_used": false,
+    "function_evaluations": 30669,
+    "diagnostic_message": "completed",
+    "event_codes": [
+      "eev_low_superheat_override",
+      "eev_low_superheat_recovered",
+      "normal_start",
+      "zone_mode_switch"
+    ],
+    "precision": "standard",
+    "rtol": 1e-05,
+    "atol": 1e-07,
+    "max_step_s": 2.0
+  },
+  "diagnostics": {
+    "mass_drift_fraction": 3.7101511339367376e-07,
+    "maximum_saved_mass_drift_fraction": 5.092296022952374e-07,
+    "energy_residual_fraction": 4.076660751228578e-05,
+    "configured_charge_error_fraction": -1.4408791620163746e-11,
+    "maximum_pre_projection_mass_error_fraction": 5.092296022952374e-07,
+    "maximum_pre_projection_energy_error_fraction": 5.132497467684454e-07,
+    "maximum_projection_correction_norm": 0.0
+  },
+  "kpis": {
+    "first_band_time_s": 544.0,
+    "stable_time_s": null,
+    "peak_absolute_error_k": 10.0,
+    "minimum_freeze_margin_k": 45.523938778256905,
+    "maximum_high_pressure_pa": 3132614.415331476
+  },
+  "assessment": {
+    "trajectory_level": "within",
+    "goal_level": "attention",
+    "protection_level": "within",
+    "numerical_quality_level": "within"
+  }
+}

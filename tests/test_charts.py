@@ -12,6 +12,7 @@ from liquid_cooling_sim.charts import (
     cycle_point_pressure_figure,
     cycle_point_temperature_figure,
     flow_actuator_figure,
+    load_step_response_figure,
     refrigerant_flow_quality_figure,
     temperature_figure,
     zone_inventory_figure,
@@ -30,8 +31,17 @@ def sample_frame() -> pd.DataFrame:
             "evaporator_wall_min_k": [294.15, 294.0, 293.9],
             "flow_l_min": [10.0, 9.8, 9.6],
             "eev_opening": [0.40, 0.45, 0.50],
+            "eev_target_opening": [0.42, 0.47, 0.52],
             "hot_gas_opening": [0.0, 0.05, 0.10],
             "compressor_speed_fraction": [1.0, 0.9, 0.8],
+            "compressor_speed_target_fraction": [1.0, 0.95, 0.85],
+            "pid_output": [0.3, 0.4, 0.5],
+            "load_power_w": [2000.0, 4000.0, 4000.0],
+            "evaporator_heat_w": [2100.0, 2500.0, 3000.0],
+            "load_to_coolant_heat_w": [1800.0, 2400.0, 2800.0],
+            "coolant_to_evaporator_heat_w": [1700.0, 2300.0, 2750.0],
+            "load_storage_power_w": [200.0, 1600.0, 1200.0],
+            "cold_side_storage_power_w": [100.0, 100.0, 50.0],
             "evaporator_two_phase_fraction": [0.78, 0.75, 0.72],
             "condenser_superheat_fraction": [0.22, 0.23, 0.24],
             "condenser_two_phase_fraction": [0.58, 0.59, 0.60],
@@ -63,6 +73,34 @@ def sample_frame() -> pd.DataFrame:
 
 
 class ChartLayoutTests(unittest.TestCase):
+    def test_load_step_response_chart_keeps_heat_path_evidence_and_event(self) -> None:
+        figure = load_step_response_figure(
+            sample_frame(),
+            DisplayUnits(mass_flow="kg/h"),
+            event_time_s=2.0,
+        )
+
+        names = {trace.name for trace in figure.data}
+        self.assertTrue(
+            {
+                "热负载",
+                "蒸发器制冷能力",
+                "PID 制冷需求",
+                "EEV 过热度目标开度",
+                "压缩机实际转速比例",
+                "压缩机冷媒流量",
+                "负载→冷却液",
+                "冷却液→蒸发器",
+                "负载实体储热",
+                "冷侧总储热",
+            }
+            <= names
+        )
+        self.assertEqual(len(figure.layout.shapes), 4)
+        self.assertTrue(all(shape.x0 == 2.0 for shape in figure.layout.shapes))
+        self.assertEqual(figure.layout.height, 900)
+        self.assertEqual(figure.layout.yaxis4.title.text, "功率 / kW")
+
     def test_low_flow_effective_config_places_setpoint_at_251_15_k(self) -> None:
         helper = getattr(engine_module, "build_effective_config", None)
         self.assertIsNotNone(helper, "engine.build_effective_config is missing")
@@ -260,6 +298,27 @@ class ChartLayoutTests(unittest.TestCase):
             self.assertFalse(any(trace.yaxis == "y2" for trace in non_temperature.data))
             self.assertNotIn("yaxis2", non_temperature.layout.to_plotly_json())
         pd.testing.assert_frame_equal(source, source_copy)
+
+    def test_cycle_point_temperature_chart_preserves_negative_signed_differences(self) -> None:
+        frame = sample_frame()
+        frame["superheat_k"] = [-2.0, 0.0, 3.0]
+        frame["subcool_k"] = [4.0, 0.0, -1.5]
+
+        figure = cycle_point_detail_figure(
+            frame,
+            view="whole_system",
+            parameter="temperature",
+        )
+        by_name = {trace.name: trace for trace in figure.data}
+
+        self.assertEqual(
+            list(by_name["蒸发器出口过热度"].y),
+            [-2.0, 0.0, 3.0],
+        )
+        self.assertEqual(
+            list(by_name["冷凝器出口过冷度"].y),
+            [4.0, 0.0, -1.5],
+        )
 
     def test_cycle_point_detail_component_selection_and_overlap_rules(self) -> None:
         frame = sample_frame()

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "overall_passed": false,
+  "numerical_conservation_passed": null,
+  "startup_goal_passed": null,
+  "protection_passed": null,
+  "performance_passed": false,
+  "status": "external_timeout",
+  "precision": "standard",
+  "requested_duration_s": 3600.0,
+  "timeout_s": 600.0,
+  "wall_time_s_lower_bound": 600.0,
+  "supervisor": "Codex shell_command external timeout_ms=600000",
+  "command": "run_long_run_acceptance.ps1 -Precision standard -DurationSeconds 3600 -OutputPeriodSeconds 2 -TimeoutSeconds 0",
+  "note": "The full trajectory did not complete within the external 600 s limit. This fails the observed performance envelope; conservation and the startup goal remain undetermined."
+}

@@ -28,7 +28,11 @@ class StreamlitAppTests(unittest.TestCase):
         batch_config.solver.output_period_s = 12.0
         batch_config.solver.max_step_s = 12.0
         batch_config.controller.control_period_s = 12.0
-        effective_setpoint_k = 280.15
+        # Keep this helper-contract test on the calibrated R134a operating
+        # branch.  A far-off 7 °C target now correctly fails closed-loop
+        # initialization and would turn this into an unrelated low-temperature
+        # calibration test.
+        effective_setpoint_k = 293.15
 
         def effective_with_distinct_setpoint(config, scenario):
             effective = build_effective_config(config, scenario)

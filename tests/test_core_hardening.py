@@ -188,6 +188,7 @@ class CoreHardeningTests(unittest.TestCase):
             heater_output_w=0.0,
             compressor_speed_fraction=1.0,
             dt_s=1.0,
+            evaporator_superheat_k=config.controller.eev_superheat.setpoint_k,
         )
 
         self.assertTrue(sample.protection.trip)
@@ -373,6 +374,18 @@ class CoreHardeningTests(unittest.TestCase):
             initial,
             tank_temperature_k=config.tank.setpoint_k + 20.0,
         )
+        # This test exercises the implicit mid-interval load event and its KPI
+        # window, not the pre-scenario equilibrium solver.  Keep the supplied
+        # synthetic state and report a deliberately non-machine-precision
+        # initializer so the analytic steady hold cannot skip the first
+        # integration interval.
+        synthetic_steady = engine_module._SteadyInitialization(
+            state=hot_initial,
+            pid_output=0.20,
+            scaled_derivative_inf_norm=1.0e-5,
+            mass_error_fraction=0.0,
+            function_evaluations=0,
+        )
         solve_calls = 0
 
         def fake_solve(fun, t_span, y0, **kwargs):
@@ -391,6 +404,11 @@ class CoreHardeningTests(unittest.TestCase):
 
         with (
             patch.object(SimulationEngine, "_initial_state", return_value=hot_initial),
+            patch.object(
+                SimulationEngine,
+                "_solve_running_steady_state",
+                return_value=synthetic_steady,
+            ),
             patch.object(engine_module, "solve_ivp", side_effect=fake_solve),
         ):
             result = SimulationEngine().run(

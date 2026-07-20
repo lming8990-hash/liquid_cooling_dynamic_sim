@@ -34,6 +34,10 @@ def synthetic_result(
             "eev_opening": [0.3, 0.4, 0.5],
             "hot_gas_opening": [0.0, 0.1, 0.0],
             "compressor_speed_fraction": [0.6, 0.7, 0.8],
+            "compressor_speed_target_fraction": [0.65, 0.75, 0.85],
+            "pid_output": [0.3, 0.4, 0.5],
+            "load_power_w": [2000.0, 3000.0, 4000.0],
+            "evaporator_heat_w": [2100.0, 2600.0, 3200.0],
             "compressor_request": [True] * count,
             "compressor_running": [True] * count,
             "compressor_request_blocked": [False, True, False],
@@ -135,6 +139,30 @@ class ParameterFeedbackTests(unittest.TestCase):
 
 
 class ResultUnitsAndReportPageTests(unittest.TestCase):
+    def test_load_step_comparison_masks_kpis_when_trial_is_invalid(self) -> None:
+        config = default_config()
+        config.solver.duration_s = 2.0
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            return_value=synthetic_result(),
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = config.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.selectbox, "选择场景").set_value(
+                ScenarioId.LOAD_STEP
+            ).run()
+            by_label(app.button, "运行所选场景").click().run()
+
+        self.assertEqual(app.exception, [])
+        comparison = app.session_state["last_batch"].comparison.iloc[0]
+        self.assertEqual(comparison["状态"], "试验无效（不是性能不合格）")
+        self.assertFalse(bool(comparison["负载阶跃试验有效"]))
+        self.assertTrue(pd.isna(comparison["IAE/(K·s)"]))
+        self.assertTrue(pd.isna(comparison["恢复时间/s"]))
+        self.assertTrue(pd.isna(comparison["阀门行程"]))
+
     def test_incomplete_model_limited_result_does_not_claim_endpoint_reached(self) -> None:
         config = default_config()
         config.solver.duration_s = 2.0
@@ -199,6 +227,33 @@ class ResultUnitsAndReportPageTests(unittest.TestCase):
         self.assertEqual(app.exception, [])
         self.assertTrue(any("预警" in item.value for item in app.warning))
 
+    def test_load_step_report_renders_closed_loop_evidence(self) -> None:
+        config = default_config()
+        config.solver.duration_s = 2.0
+        config.solver.output_period_s = 1.0
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            return_value=synthetic_result(),
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = config.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.selectbox, "选择场景").set_value(
+                ScenarioId.LOAD_STEP
+            ).run()
+            by_label(app.button, "运行所选场景").click().run()
+            by_label(app.radio, "页面").set_value("解读报告").run()
+
+        self.assertEqual(app.exception, [])
+        report_chart_specs = [
+            json.loads(item.proto.spec) for item in app.get("plotly_chart")
+        ]
+        report_chart_titles = {
+            item["layout"]["title"]["text"] for item in report_chart_specs
+        }
+        self.assertIn("负载阶跃闭环响应证据", report_chart_titles)
+
     def test_units_more_clouds_and_report_page_are_integrated(self) -> None:
         config = default_config()
         config.solver.duration_s = 2.0
@@ -259,6 +314,7 @@ class ResultUnitsAndReportPageTests(unittest.TestCase):
         captions = "\n".join(item.value for item in app.caption)
         self.assertIn("重合曲线表示同一零容积连接点", captions)
         self.assertIn("整机模块按 P1–P4 独立热力状态去重", captions)
+        self.assertIn("有符号温差，允许为负", captions)
 
         by_label(app.selectbox, "图表参数").set_value("pressure").run()
         pressure_specs = [json.loads(item.proto.spec) for item in app.get("plotly_chart")]

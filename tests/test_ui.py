@@ -48,16 +48,29 @@ class UiTests(unittest.TestCase):
                 "high_pressure_trip_bar": 40.0,
                 "running_low_pressure_bar": 8.0,
                 "running_high_pressure_bar": 25.0,
+                "maximum_condenser_subcool_k": 18.0,
+                "minimum_condenser_outlet_approach_k": 0.7,
                 "eev_flow_coefficient_micro_m2": 1.25,
                 "eev_leakage_percent": 1.5,
                 "valve_time_constant_s": 6.0,
                 "valve_max_rate_percent_s": 15.0,
+                "eev_superheat_enabled": True,
+                "eev_superheat_setpoint_k": 6.0,
+                "eev_superheat_kp": 0.08,
+                "eev_superheat_ki": 0.003,
+                "eev_low_superheat_close_k": 2.5,
+                "eev_low_superheat_reopen_k": 4.5,
+                "eev_minimum_opening_percent": 3.0,
+                "eev_maximum_opening_percent": 90.0,
+                "eev_startup_opening_percent": 25.0,
+                "eev_startup_hold_s": 8.0,
                 "compressor_displacement_cm3_rev": 22.0,
                 "compressor_speed_rpm": 3600.0,
                 "compressor_volumetric_efficiency_percent": 82.0,
                 "compressor_isentropic_efficiency_percent": 73.0,
                 "compressor_mechanical_efficiency_percent": 95.0,
                 "compressor_speed_ramp_s": 12.0,
+                "compressor_minimum_speed_percent": 25.0,
                 "compressor_capacity_multiplier": 2.2,
                 "evaporator_refrigerant_volume_l": 7.5,
                 "evaporator_wall_capacity_kj_k": 20.0,
@@ -87,16 +100,38 @@ class UiTests(unittest.TestCase):
             updated.refrigerant.running_initial_high_pressure_pa,
             2_500_000.0,
         )
+        self.assertAlmostEqual(updated.refrigerant.maximum_condenser_subcool_k, 18.0)
+        self.assertAlmostEqual(
+            updated.refrigerant.minimum_condenser_outlet_approach_k,
+            0.7,
+        )
         self.assertAlmostEqual(updated.valves.eev_flow_coefficient, 1.25e-6)
         self.assertAlmostEqual(updated.valves.leakage_fraction, 0.015)
         self.assertAlmostEqual(updated.valves.actuator_time_constant_s, 6.0)
         self.assertAlmostEqual(updated.valves.maximum_rate_per_s, 0.15)
+        self.assertTrue(updated.controller.eev_superheat.enabled)
+        self.assertAlmostEqual(updated.controller.eev_superheat.setpoint_k, 6.0)
+        self.assertAlmostEqual(updated.controller.eev_superheat.kp_per_k, 0.08)
+        self.assertAlmostEqual(updated.controller.eev_superheat.ki_per_k_s, 0.003)
+        self.assertAlmostEqual(
+            updated.controller.eev_superheat.low_superheat_close_k,
+            2.5,
+        )
+        self.assertAlmostEqual(
+            updated.controller.eev_superheat.low_superheat_reopen_k,
+            4.5,
+        )
+        self.assertAlmostEqual(updated.controller.eev_superheat.minimum_opening, 0.03)
+        self.assertAlmostEqual(updated.controller.eev_superheat.maximum_opening, 0.90)
+        self.assertAlmostEqual(updated.controller.eev_superheat.startup_opening, 0.25)
+        self.assertAlmostEqual(updated.controller.eev_superheat.startup_hold_s, 8.0)
         self.assertAlmostEqual(updated.compressor.displacement_m3_rev, 22.0e-6)
         self.assertAlmostEqual(updated.compressor.speed_rev_s, 60.0)
         self.assertAlmostEqual(updated.compressor.volumetric_efficiency, 0.82)
         self.assertAlmostEqual(updated.compressor.isentropic_efficiency, 0.73)
         self.assertAlmostEqual(updated.compressor.mechanical_efficiency, 0.95)
         self.assertAlmostEqual(updated.compressor.speed_ramp_s, 12.0)
+        self.assertAlmostEqual(updated.compressor.minimum_speed_fraction, 0.25)
         self.assertAlmostEqual(
             updated.compressor.maximum_evaporator_capacity_multiplier,
             2.2,
@@ -159,6 +194,36 @@ class UiTests(unittest.TestCase):
 
         self.assertEqual(source.model_dump(mode="python"), source_snapshot)
 
+    def test_r77_is_rejected_atomically_and_points_to_r744(self) -> None:
+        source = default_config()
+        source_snapshot = source.model_dump(mode="python")
+
+        with self.assertRaisesRegex(ValueError, "R77.*R744"):
+            apply_engineering_inputs(
+                source,
+                {"refrigerant": "R77", "refrigerant_charge_kg": 0.4},
+            )
+
+        self.assertEqual(source.model_dump(mode="python"), source_snapshot)
+
+    def test_invalid_eev_hysteresis_rejects_all_changes_atomically(self) -> None:
+        source = default_config()
+        source_snapshot = source.model_dump(mode="python")
+
+        with self.assertRaises(ValueError):
+            apply_engineering_inputs(
+                source,
+                {
+                    "load_kw": 5.0,
+                    "eev_superheat_enabled": True,
+                    "eev_superheat_setpoint_k": 6.0,
+                    "eev_low_superheat_close_k": 5.0,
+                    "eev_low_superheat_reopen_k": 4.0,
+                },
+            )
+
+        self.assertEqual(source.model_dump(mode="python"), source_snapshot)
+
     def test_all_scenarios_have_chinese_display_names(self) -> None:
         labels = [scenario_display_name(item) for item in ScenarioId]
 
@@ -199,7 +264,10 @@ class UiTests(unittest.TestCase):
             {
                 "refrigerant_charge_kg": 1.8,
                 "low_pressure_trip_bar": 1.0,
+                "minimum_condenser_outlet_approach_k": 0.7,
                 "eev_flow_coefficient_micro_m2": 1.25,
+                "eev_superheat_enabled": False,
+                "eev_superheat_setpoint_k": 6.0,
                 "compressor_displacement_cm3_rev": 22.0,
                 "compressor_speed_rpm": 3600.0,
                 "evaporator_refrigerant_volume_l": 7.5,
@@ -217,7 +285,10 @@ class UiTests(unittest.TestCase):
         expected = {
             "冷媒充注量": ("1.8", "kg"),
             "低压保护阈值": ("1", "bar(a)"),
+            "冷凝器出口最低环境温差": ("0.7", "℃"),
             "EEV 等效流量系数": ("1.25", "10⁻⁶ m²"),
+            "独立 EEV 过热度控制": ("禁用", "—"),
+            "EEV 过热度设定": ("6", "℃"),
             "压缩机排量": ("22", "cm³/rev"),
             "压缩机额定转速": ("3600", "r/min"),
             "蒸发器冷媒容积": ("7.5", "L"),

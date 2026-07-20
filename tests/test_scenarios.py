@@ -4,11 +4,153 @@ from unittest.mock import patch
 import pandas as pd
 
 from liquid_cooling_sim.config import ScenarioId, default_config
-from liquid_cooling_sim.engine import SimulationResult, SolverDiagnostics
-from liquid_cooling_sim.scenarios import ScenarioRunner, build_scenario_specs, calculate_kpis
+from liquid_cooling_sim.engine import EventRecord, SimulationResult, SolverDiagnostics
+from liquid_cooling_sim.scenarios import (
+    ScenarioRunner,
+    _terminal_load_step_steady_state,
+    assess_load_step_trial,
+    build_scenario_specs,
+    calculate_kpis,
+)
 
 
 class ScenarioTests(unittest.TestCase):
+    @staticmethod
+    def _balanced_terminal_cycle_frame() -> pd.DataFrame:
+        times = list(range(0, 201, 10))
+        count = len(times)
+        return pd.DataFrame(
+            {
+                "time_s": times,
+                "tank_temperature_k": [293.15] * count,
+                "load_temperature_k": [294.15] * count,
+                "load_power_w": [4000.0] * count,
+                "heater_output_w": [0.0] * count,
+                "ambient_tank_heat_w": [0.0] * count,
+                "evaporator_heat_w": [4000.0] * count,
+                "load_storage_power_w": [0.0] * count,
+                "tank_storage_power_w": [0.0] * count,
+                "evaporator_wall_storage_power_w": [0.0] * count,
+                "refrigerant_storage_power_w": [0.0] * count,
+                "condenser_wall_storage_power_w": [0.0] * count,
+                "cold_side_storage_power_w": [0.0] * count,
+                "pid_output": [0.50] * count,
+                "compressor_speed_fraction": [0.50] * count,
+                "eev_opening": [0.50] * count,
+                "low_pressure_pa": [500_000.0] * count,
+                "high_pressure_pa": [2_000_000.0] * count,
+                "condenser_outlet_temperature_k": [308.15] * count,
+                "superheat_k": [5.0] * count,
+                "compressor_refrigerant_mass_flow_kg_s": [0.02] * count,
+                "eev_refrigerant_mass_flow_kg_s": [0.02] * count,
+                "eev_outlet_vapor_quality": [0.20] * count,
+                "condenser_air_heat_w": [5000.0] * count,
+                "refrigerant_inventory_mass_rate_kg_s": [0.0] * count,
+            }
+        )
+
+    def test_terminal_new_steady_requires_a_flowing_two_phase_rejecting_cycle(
+        self,
+    ) -> None:
+        config = default_config()
+        frame = self._balanced_terminal_cycle_frame()
+
+        baseline = _terminal_load_step_steady_state(frame, config, 90.0)
+        self.assertTrue(baseline["passed"])
+
+        contradictions = (
+            ("eev_outlet_vapor_quality", 1.0),
+            ("eev_refrigerant_mass_flow_kg_s", 0.0),
+            ("compressor_refrigerant_mass_flow_kg_s", 0.0),
+            ("condenser_air_heat_w", -100.0),
+        )
+        for column, value in contradictions:
+            with self.subTest(column=column):
+                contradicted = frame.copy()
+                contradicted.loc[contradicted["time_s"] >= 140.0, column] = value
+                assessment = _terminal_load_step_steady_state(
+                    contradicted,
+                    config,
+                    90.0,
+                )
+                self.assertFalse(assessment["passed"])
+                self.assertEqual(
+                    assessment["status"],
+                    "cycle_state_not_physical",
+                )
+
+    @staticmethod
+    def _qualified_load_step_result(
+        *,
+        event_running: bool = True,
+        pre_projection_energy_error: float = 1.0e-6,
+        excursion: bool = True,
+    ) -> SimulationResult:
+        setpoint = 293.15
+        times = list(range(0, 201, 10))
+        temperature = [setpoint] * len(times)
+        if excursion:
+            post_errors = {
+                100: 0.15,
+                110: 0.25,
+                120: 0.40,
+                130: 0.15,
+                140: 0.10,
+                150: 0.08,
+                160: 0.06,
+                170: 0.05,
+                180: 0.04,
+                190: 0.03,
+                200: 0.02,
+            }
+        else:
+            post_errors = {time_s: 0.10 for time_s in range(100, 201, 10)}
+        for index, time_s in enumerate(times):
+            temperature[index] += post_errors.get(time_s, 0.0)
+
+        post = [time_s > 90 for time_s in times]
+        running = [True] * len(times)
+        running[times.index(90)] = event_running
+        frame = pd.DataFrame(
+            {
+                "time_s": times,
+                "tank_temperature_k": temperature,
+                "freeze_margin_k": [20.0] * len(times),
+                "high_pressure_pa": [1_100_000.0] * len(times),
+                "compressor_running": running,
+                "compressor_request": [True] * len(times),
+                "compressor_request_blocked": [False] * len(times),
+                "compressor_refrigerant_mass_flow_kg_s": [
+                    0.009 if is_post else 0.008 for is_post in post
+                ],
+                "pid_output": [0.30 if is_post else 0.20 for is_post in post],
+                "evaporator_heat_w": [2200.0 if is_post else 2000.0 for is_post in post],
+                "eev_opening": [0.3] * len(times),
+                "hot_gas_opening": [0.0] * len(times),
+            }
+        )
+        return SimulationResult(
+            frame,
+            {"completed": True, "initialization_steady": True},
+            [],
+            SolverDiagnostics(
+                success=True,
+                message="completed",
+                method="BDF",
+                fallback_used=False,
+                function_evaluations=1,
+                runtime_s=0.1,
+                mass_drift_fraction=1.0e-8,
+                energy_residual_fraction=1.0e-6,
+                configured_charge_error_fraction=1.0e-8,
+                maximum_pre_projection_mass_error_fraction=1.0e-8,
+                maximum_pre_projection_energy_error_fraction=(
+                    pre_projection_energy_error
+                ),
+                maximum_projection_correction_norm=1.0e-8,
+            ),
+        )
+
     def test_runner_marks_completed_model_limited_case_as_qualitative(self) -> None:
         frame = pd.DataFrame(
             {
@@ -77,7 +219,7 @@ class ScenarioTests(unittest.TestCase):
             energy_residual_fraction=0.0,
             configured_charge_error_fraction=0.0,
         )
-        result = SimulationResult(frame, {}, [], diagnostics)
+        result = SimulationResult(frame, {"completed": True}, [], diagnostics)
 
         class FixedEngine:
             def run(self, config, scenario):
@@ -116,6 +258,11 @@ class ScenarioTests(unittest.TestCase):
             self.assertEqual(spec.label, label)
             self.assertEqual(spec.id, ScenarioId.LOW_FLOW_FREEZE)
             self.assertEqual(spec.setpoint_k, 251.15)
+            self.assertEqual(spec.refrigerant_charge_override_kg, 0.8)
+            self.assertEqual(
+                spec.independent_low_temperature_preset_id,
+                "low_flow_r134a_low_temperature_v1",
+            )
         self.assertEqual(
             [spec.protection_enabled for spec in batch.specs.values()],
             [True, False],
@@ -140,6 +287,199 @@ class ScenarioTests(unittest.TestCase):
         specs = build_scenario_specs(config, ScenarioId.PID_COMPARE)
 
         self.assertEqual([item.event_time_s for item in specs], [9.0, 9.0, 9.0])
+
+    def test_load_step_preserves_90_second_event_when_observation_is_extended(self) -> None:
+        config = default_config()
+        config.solver.duration_s = 360.0
+
+        extended = build_scenario_specs(config, ScenarioId.LOAD_STEP)[0]
+        config.solver.duration_s = 100.0
+        short = build_scenario_specs(config, ScenarioId.LOAD_STEP)[0]
+
+        self.assertEqual(extended.event_time_s, 90.0)
+        self.assertEqual(short.event_time_s, 50.0)
+
+    def test_valid_load_step_requires_response_and_peak_then_sixty_second_dwell(self) -> None:
+        config = default_config()
+        result = self._qualified_load_step_result()
+
+        assessment = assess_load_step_trial(result, config, 90.0)
+
+        self.assertTrue(assessment.trial_valid)
+        self.assertTrue(assessment.baseline_passed)
+        self.assertTrue(assessment.event_compressor_online_passed)
+        self.assertTrue(assessment.response_passed)
+        self.assertTrue(assessment.excursion_detected)
+        self.assertTrue(assessment.peak_detected)
+        self.assertEqual(
+            assessment.recovery_status,
+            "recovered_with_continuous_dwell",
+        )
+        self.assertEqual(assessment.recovery_time_s, 40.0)
+
+    def test_load_step_inside_band_has_no_fabricated_zero_recovery_time(self) -> None:
+        config = default_config()
+        result = self._qualified_load_step_result(excursion=False)
+
+        assessment = assess_load_step_trial(result, config, 90.0)
+
+        self.assertTrue(assessment.trial_valid)
+        self.assertEqual(assessment.recovery_status, "no_identifiable_excursion")
+        self.assertTrue(pd.isna(assessment.recovery_time_s))
+
+    def test_load_step_identifies_peak_that_is_contained_inside_control_band(self) -> None:
+        config = default_config()
+        result = self._qualified_load_step_result(excursion=False)
+        for time_s, error_k in {
+            100: 0.01,
+            110: 0.03,
+            120: 0.02,
+            130: 0.015,
+            140: 0.01,
+            150: 0.008,
+            160: 0.007,
+            170: 0.006,
+            180: 0.005,
+            190: 0.005,
+            200: 0.005,
+        }.items():
+            result.time_series.loc[
+                result.time_series["time_s"] == time_s,
+                "tank_temperature_k",
+            ] = config.tank.setpoint_k + error_k
+        assessment = assess_load_step_trial(result, config, 90.0)
+
+        self.assertTrue(assessment.trial_valid)
+        self.assertFalse(assessment.excursion_detected)
+        self.assertTrue(assessment.peak_detected)
+        self.assertEqual(
+            assessment.recovery_status,
+            "contained_within_control_band_after_peak",
+        )
+        self.assertTrue(pd.isna(assessment.recovery_time_s))
+
+    def test_load_step_missing_temperature_cannot_prove_continuous_recovery(self) -> None:
+        config = default_config()
+        result = self._qualified_load_step_result()
+        result.time_series.loc[
+            result.time_series["time_s"].between(130, 170),
+            "tank_temperature_k",
+        ] = float("nan")
+
+        assessment = assess_load_step_trial(result, config, 90.0)
+
+        self.assertTrue(assessment.trial_valid)
+        self.assertTrue(assessment.excursion_detected)
+        self.assertTrue(assessment.peak_detected)
+        self.assertEqual(
+            assessment.recovery_status,
+            "post_event_data_incomplete",
+        )
+        self.assertTrue(pd.isna(assessment.recovery_time_s))
+
+    def test_load_step_does_not_call_wrong_direction_valley_a_peak(self) -> None:
+        config = default_config()
+        result = self._qualified_load_step_result(excursion=False)
+        for time_s, error_k in {
+            100: -0.01,
+            110: -0.04,
+            120: -0.02,
+            130: -0.01,
+        }.items():
+            result.time_series.loc[
+                result.time_series["time_s"] == time_s,
+                "tank_temperature_k",
+            ] = config.tank.setpoint_k + error_k
+
+        assessment = assess_load_step_trial(result, config, 90.0)
+
+        self.assertTrue(assessment.trial_valid)
+        self.assertFalse(assessment.peak_detected)
+        self.assertEqual(assessment.recovery_status, "no_identifiable_excursion")
+
+    def test_load_step_baseline_interpolates_missing_window_boundary(self) -> None:
+        config = default_config()
+        result = self._qualified_load_step_result()
+        result.time_series.drop(
+            result.time_series.index[result.time_series["time_s"] == 60],
+            inplace=True,
+        )
+        result.time_series.reset_index(drop=True, inplace=True)
+
+        assessment = assess_load_step_trial(result, config, 90.0)
+
+        self.assertTrue(assessment.trial_valid)
+        self.assertTrue(assessment.baseline_passed)
+        self.assertEqual(assessment.baseline_duration_s, 30.0)
+
+    def test_load_step_protection_trip_invalidates_performance_kpis(self) -> None:
+        config = default_config()
+        result = self._qualified_load_step_result()
+        result.events.append(
+            EventRecord(
+                120.0,
+                "low_flow_trip",
+                "warning",
+                "test-only low-flow trip",
+            )
+        )
+
+        assessment = assess_load_step_trial(result, config, 90.0)
+
+        self.assertFalse(assessment.trial_valid)
+        self.assertFalse(assessment.protection_clear)
+        self.assertFalse(assessment.iae_eligible)
+        self.assertFalse(assessment.eev_conclusion_eligible)
+        self.assertIn("保护跳机", "；".join(assessment.invalid_reasons))
+
+    def test_invalid_load_step_suppresses_integrated_and_eev_kpis(self) -> None:
+        result = self._qualified_load_step_result(
+            event_running=False,
+            pre_projection_energy_error=0.01,
+        )
+
+        class FixedEngine:
+            def run(self, config, scenario):
+                return result
+
+        config = default_config()
+        config.solver.duration_s = 200.0
+        batch = ScenarioRunner(engine=FixedEngine()).run(config, ScenarioId.LOAD_STEP)
+        row = batch.comparison.iloc[0]
+
+        self.assertFalse(row["load_step_trial_valid"])
+        self.assertEqual(row["status"], "invalid_load_step_trial")
+        self.assertTrue(pd.isna(row["iae_k_s"]))
+        self.assertTrue(pd.isna(row["recovery_time_s"]))
+        self.assertTrue(pd.isna(row["valve_travel"]))
+        self.assertFalse(row["load_step_eev_conclusion_eligible"])
+        self.assertIn("阶跃时压缩机", row["load_step_invalid_reasons"])
+        self.assertIn("投影前守恒误差", row["load_step_invalid_reasons"])
+
+    def test_response_below_threshold_suppresses_only_eev_travel(self) -> None:
+        result = self._qualified_load_step_result()
+        post = result.time_series["time_s"] > 90.0
+        result.time_series.loc[post, "pid_output"] = 0.20
+        result.time_series.loc[post, "evaporator_heat_w"] = 2000.0
+        result.time_series.loc[
+            post, "compressor_refrigerant_mass_flow_kg_s"
+        ] = 0.008
+        result.time_series.loc[post, "eev_opening"] = 0.6
+
+        class FixedEngine:
+            def run(self, config, scenario):
+                return result
+
+        config = default_config()
+        config.solver.duration_s = 200.0
+        batch = ScenarioRunner(engine=FixedEngine()).run(config, ScenarioId.LOAD_STEP)
+        row = batch.comparison.iloc[0]
+
+        self.assertTrue(row["load_step_trial_valid"])
+        self.assertFalse(row["load_step_response_passed"])
+        self.assertFalse(row["load_step_eev_conclusion_eligible"])
+        self.assertTrue(pd.isna(row["valve_travel"]))
+        self.assertTrue(pd.notna(row["iae_k_s"]))
 
     def test_low_flow_scenario_compares_protected_and_analysis_only_cases(self) -> None:
         specs = build_scenario_specs(default_config(), ScenarioId.LOW_FLOW_FREEZE)
@@ -217,7 +557,23 @@ class ScenarioTests(unittest.TestCase):
         self.assertTrue(pd.isna(kpis["peak_absolute_error_k"]))
         self.assertTrue(pd.isna(kpis["iae_k_s"]))
 
-    def test_low_flow_protection_trips_before_unprotected_case_crosses_freeze_point(self) -> None:
+    def test_event_kpis_do_not_fabricate_recovery_when_always_inside_band(self) -> None:
+        frame = pd.DataFrame(
+            {
+                "time_s": [0.0, 10.0, 20.0],
+                "tank_temperature_k": [293.15, 293.25, 293.20],
+                "freeze_margin_k": [20.0] * 3,
+                "high_pressure_pa": [1_000_000.0] * 3,
+                "eev_opening": [0.2] * 3,
+                "hot_gas_opening": [0.0] * 3,
+            }
+        )
+
+        kpis = calculate_kpis(frame, setpoint_k=293.15, event_time_s=0.0)
+
+        self.assertTrue(pd.isna(kpis["recovery_time_s"]))
+
+    def test_low_flow_protection_trips_before_unprotected_case_erodes_freeze_margin(self) -> None:
         config = default_config()
         config.solver.duration_s = 22.0
         config.solver.output_period_s = 1.0
@@ -225,6 +581,11 @@ class ScenarioTests(unittest.TestCase):
         batch = ScenarioRunner().run(config, ScenarioId.LOW_FLOW_FREEZE)
         protected, unprotected = list(batch.runs.values())
         protected_spec = next(iter(batch.specs.values()))
+
+        self.assertTrue(protected.diagnostics.success)
+        self.assertTrue(unprotected.diagnostics.success)
+        self.assertTrue(protected.summary["steady_state_initialization_used"])
+        self.assertTrue(unprotected.summary["steady_state_initialization_used"])
 
         trip_events = [event for event in protected.events if event.code == "safety_trip"]
         self.assertTrue(trip_events)

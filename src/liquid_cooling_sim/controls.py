@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 
-from .config import ControllerConfig, SimulationConfig
+from .config import (
+    ControllerConfig,
+    EEVSuperheatControlConfig,
+    SimulationConfig,
+)
 
 
 def _require_finite(**values: float) -> None:
@@ -50,7 +54,10 @@ class PIDResult:
 
 
 class PIDController:
-    def __init__(self, config: ControllerConfig) -> None:
+    def __init__(
+        self,
+        config: ControllerConfig | EEVSuperheatControlConfig,
+    ) -> None:
         self.config = config
 
     def update(
@@ -117,6 +124,136 @@ class PIDController:
             derivative=derivative_term,
             saturated=raw != output,
             state=new_state,
+        )
+
+
+@dataclass(frozen=True)
+class EEVSuperheatState:
+    pid: PIDState = PIDState()
+    low_superheat_latched: bool = False
+    running_elapsed_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class EEVSuperheatResult:
+    state: EEVSuperheatState
+    target_opening: float
+    unconstrained_target_opening: float
+    error_k: float
+    pid: PIDResult
+    integral_held: bool
+    low_superheat_override_active: bool
+    mode: str
+
+
+class EEVSuperheatController:
+    """Discrete EEV PI/PID with low-superheat hysteresis and tracking."""
+
+    def __init__(self, config: EEVSuperheatControlConfig) -> None:
+        self.config = config
+        self.pid = PIDController(config)
+
+    def _tracked_pid(
+        self,
+        result: PIDResult,
+        tracked_opening: float,
+    ) -> PIDResult:
+        cfg = self.config
+        tracked = min(max(tracked_opening, cfg.minimum_opening), cfg.maximum_opening)
+        if cfg.ki_per_k_s > 0.0:
+            integral = (
+                tracked - result.proportional - result.derivative
+            ) / cfg.ki_per_k_s
+        else:
+            integral = result.state.integral
+        state = PIDState(
+            integral=integral,
+            previous_measurement_k=result.state.previous_measurement_k,
+            filtered_derivative=result.state.filtered_derivative,
+        )
+        return PIDResult(
+            output=tracked,
+            proportional=result.proportional,
+            integral_term=cfg.ki_per_k_s * integral,
+            derivative=result.derivative,
+            saturated=False,
+            state=state,
+        )
+
+    def update(
+        self,
+        measured_superheat_k: float,
+        state: EEVSuperheatState,
+        dt_s: float,
+        *,
+        compressor_running: bool,
+        safety_trip: bool,
+    ) -> EEVSuperheatResult:
+        _require_finite(
+            measured_superheat_k=measured_superheat_k,
+            running_elapsed_s=state.running_elapsed_s,
+            dt_s=dt_s,
+        )
+        cfg = self.config
+        dt = max(float(dt_s), 0.0)
+        running_elapsed_s = state.running_elapsed_s + dt if compressor_running else 0.0
+        latched = state.low_superheat_latched
+        if measured_superheat_k <= cfg.low_superheat_close_k:
+            latched = True
+        elif measured_superheat_k >= cfg.low_superheat_reopen_k:
+            latched = False
+
+        error_k = measured_superheat_k - cfg.setpoint_k
+        freeze_integral = bool(safety_trip or not compressor_running or latched)
+        pid_result = self.pid.update(
+            error_k,
+            measured_superheat_k,
+            state.pid,
+            dt,
+            output_min=cfg.minimum_opening,
+            output_max=cfg.maximum_opening,
+            freeze_integral=freeze_integral,
+        )
+        unconstrained_target = pid_result.output
+        target = pid_result.output
+        mode = "superheat_pid"
+        integral_held = freeze_integral
+        tracking_opening: float | None = None
+
+        if safety_trip:
+            target = 0.0
+            tracking_opening = cfg.minimum_opening
+            mode = "safety_trip"
+        elif not compressor_running:
+            target = 0.0
+            tracking_opening = cfg.minimum_opening
+            mode = "compressor_stopped"
+        elif latched:
+            target = 0.0
+            tracking_opening = cfg.minimum_opening
+            mode = "low_superheat_override"
+        elif running_elapsed_s <= cfg.startup_hold_s + 1.0e-12:
+            target = cfg.startup_opening
+            tracking_opening = cfg.startup_opening
+            integral_held = True
+            mode = "startup_preposition"
+
+        if tracking_opening is not None:
+            pid_result = self._tracked_pid(pid_result, tracking_opening)
+
+        return EEVSuperheatResult(
+            state=EEVSuperheatState(
+                pid=pid_result.state,
+                low_superheat_latched=latched,
+                running_elapsed_s=running_elapsed_s,
+            ),
+            target_opening=float(target),
+            unconstrained_target_opening=float(unconstrained_target),
+            error_k=float(error_k),
+            pid=pid_result,
+            integral_held=integral_held,
+            low_superheat_override_active=latched,
+            mode=mode,
         )
 
 
@@ -236,9 +373,10 @@ class ProtectionMonitor:
         low_flow_warning = flow_ratio < protection.flow_warning_ratio
         if low_flow_condition:
             low_flow_elapsed = state.low_flow_elapsed_s + dt
-        elif low_flow_warning:
-            low_flow_elapsed = state.low_flow_elapsed_s
         else:
+            # Trip delay means continuous time below the trip threshold.
+            # Remaining inside the wider warning band is not continuous trip
+            # exposure and must break the dwell interval.
             low_flow_elapsed = 0.0
 
         freeze_limit = self.config.coolant.freeze_point_k + protection.freeze_trip_margin_k
@@ -249,9 +387,9 @@ class ProtectionMonitor:
         freeze_warning = evaporator_wall_k <= freeze_warning_limit
         if freeze_delay_condition:
             freeze_elapsed = state.freeze_elapsed_s + dt
-        elif freeze_warning:
-            freeze_elapsed = state.freeze_elapsed_s
         else:
+            # As with low flow, the warning band may remain alarmed but does
+            # not preserve elapsed time at the stricter delayed-trip limit.
             freeze_elapsed = 0.0
 
         if low_flow_warning:
@@ -311,6 +449,7 @@ class ActuatorTargets:
     hot_gas_target: float
     heater_target_w: float
     compressor_request: bool
+    compressor_speed_target: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -320,6 +459,7 @@ class RuntimeControlSample:
     compressor: CompressorDecision
     protection: ProtectionDecision
     integral_held: bool
+    eev_superheat: EEVSuperheatResult | None = None
 
 
 def map_temperature_demand(
@@ -354,7 +494,11 @@ def map_temperature_demand(
         request = compressor_running
     if abs(temperature_error_k) <= deadband and demand < 0.0:
         heater = min(heater, 0.15 * config.controller.heater_max_w)
-    return ActuatorTargets(eev, hot_gas, heater, request)
+    speed_target = (
+        config.compressor.minimum_speed_fraction
+        + (1.0 - config.compressor.minimum_speed_fraction) * max(demand, 0.0)
+    )
+    return ActuatorTargets(eev, hot_gas, heater, request, speed_target)
 
 
 def downstream_constraint_blocks_integral(
@@ -412,11 +556,15 @@ def downstream_constraint_blocks_integral(
             and requested_rate >= maximum_rate_per_s - tolerance
         )
 
+    independent_eev = config.controller.eev_superheat.enabled
     if cooling_demand:
         actuator_rate_blocked = any(
             (
-                targets.eev_target > eev_opening + tolerance
-                and rate_limited(targets.eev_target, eev_opening),
+                (
+                    not independent_eev
+                    and targets.eev_target > eev_opening + tolerance
+                    and rate_limited(targets.eev_target, eev_opening)
+                ),
                 targets.hot_gas_target < hot_gas_opening - tolerance
                 and rate_limited(targets.hot_gas_target, hot_gas_opening),
             )
@@ -425,8 +573,11 @@ def downstream_constraint_blocks_integral(
     else:
         actuator_rate_blocked = any(
             (
-                targets.eev_target < eev_opening - tolerance
-                and rate_limited(targets.eev_target, eev_opening),
+                (
+                    not independent_eev
+                    and targets.eev_target < eev_opening - tolerance
+                    and rate_limited(targets.eev_target, eev_opening)
+                ),
                 targets.hot_gas_target > hot_gas_opening + tolerance
                 and rate_limited(targets.hot_gas_target, hot_gas_opening),
             )
@@ -454,6 +605,10 @@ def advance_control_sample(
     pid_controller: PIDController | None = None,
     compressor_machine: CompressorStateMachine | None = None,
     protection_monitor: ProtectionMonitor | None = None,
+    eev_superheat_state: EEVSuperheatState | None = None,
+    evaporator_superheat_k: float | None = None,
+    eev_superheat_controller: EEVSuperheatController | None = None,
+    compressor_request_override: bool | None = None,
 ) -> RuntimeControlSample:
     """Evaluate one sample from immutable pre-sample states and commit one result."""
 
@@ -491,6 +646,12 @@ def advance_control_sample(
         compressor_state.running,
         config,
     )
+    thermostat_request = mapped.compressor_request
+    if compressor_request_override is not None:
+        mapped = replace(
+            mapped,
+            compressor_request=bool(compressor_request_override),
+        )
     compressor_decision = machine.update(
         compressor_state,
         mapped.compressor_request,
@@ -499,16 +660,23 @@ def advance_control_sample(
     )
     integral_held = protection_result.trip
 
-    if not integral_held and downstream_constraint_blocks_integral(
-        error_k=error_k,
-        pid_output=pid_result.output,
-        targets=mapped,
-        compressor_decision=compressor_decision,
-        eev_opening=eev_opening,
-        hot_gas_opening=hot_gas_opening,
-        heater_output_w=heater_output_w,
-        compressor_speed_fraction=compressor_speed_fraction,
-        config=config,
+    request_override_blocks_integral = bool(
+        compressor_request_override is not None
+        and bool(compressor_request_override) != thermostat_request
+    )
+    if not integral_held and (
+        request_override_blocks_integral
+        or downstream_constraint_blocks_integral(
+            error_k=error_k,
+            pid_output=pid_result.output,
+            targets=mapped,
+            compressor_decision=compressor_decision,
+            eev_opening=eev_opening,
+            hot_gas_opening=hot_gas_opening,
+            heater_output_w=heater_output_w,
+            compressor_speed_fraction=compressor_speed_fraction,
+            config=config,
+        )
     ):
         pid_result = pid.update(
             error_k,
@@ -523,6 +691,11 @@ def advance_control_sample(
             compressor_state.running,
             config,
         )
+        if compressor_request_override is not None:
+            mapped = replace(
+                mapped,
+                compressor_request=bool(compressor_request_override),
+            )
         compressor_decision = machine.update(
             compressor_state,
             mapped.compressor_request,
@@ -541,6 +714,29 @@ def advance_control_sample(
                 else 0.0
             ),
             compressor_request=False,
+            compressor_speed_target=0.0,
+        )
+
+    eev_superheat_result: EEVSuperheatResult | None = None
+    if config.controller.eev_superheat.enabled:
+        if evaporator_superheat_k is None:
+            raise ValueError(
+                "evaporator_superheat_k is required when independent EEV control is enabled"
+            )
+        eev_state = eev_superheat_state or EEVSuperheatState()
+        eev_controller = eev_superheat_controller or EEVSuperheatController(
+            config.controller.eev_superheat
+        )
+        eev_superheat_result = eev_controller.update(
+            evaporator_superheat_k,
+            eev_state,
+            dt_s,
+            compressor_running=compressor_decision.state.running,
+            safety_trip=protection_result.trip,
+        )
+        mapped = replace(
+            mapped,
+            eev_target=eev_superheat_result.target_opening,
         )
 
     return RuntimeControlSample(
@@ -549,4 +745,5 @@ def advance_control_sample(
         compressor=compressor_decision,
         protection=protection_result,
         integral_held=integral_held,
+        eev_superheat=eev_superheat_result,
     )

@@ -153,16 +153,26 @@ class MovingBoundaryModel:
         condenser_threshold = 1.05 * self.config.condenser.minimum_zone_fraction
         evaporator_names = ("tp", "sh")
         condenser_names = ("sh", "tp", "sc")
-        evaporator_active = [
-            name
-            for name, fraction in zip(evaporator_names, inventory.evaporator_fractions)
-            if fraction > evaporator_threshold
-        ]
-        condenser_active = [
-            name
-            for name, fraction in zip(condenser_names, inventory.condenser_fractions)
-            if fraction > condenser_threshold
-        ]
+        evaporator_active = []
+        for name, fraction in zip(
+            evaporator_names,
+            inventory.evaporator_fractions,
+        ):
+            if fraction <= evaporator_threshold:
+                continue
+            if name == "sh" and state.evaporator_superheat_k <= 0.101:
+                continue
+            evaporator_active.append(name)
+        condenser_active = []
+        for name, fraction in zip(
+            condenser_names,
+            inventory.condenser_fractions,
+        ):
+            if fraction <= condenser_threshold:
+                continue
+            if name == "sc" and state.condenser_subcool_k <= 0.101:
+                continue
+            condenser_active.append(name)
         return (
             f"evap:{'+'.join(evaporator_active) or 'none'}"
             f"|cond:{'+'.join(condenser_active) or 'none'}"
@@ -177,6 +187,7 @@ class MovingBoundaryModel:
         """
 
         maximum = self.config.refrigerant.maximum_condenser_subcool_k
+        saturation_k: float | None = None
         minimum_temperature_k = getattr(
             self.properties,
             "minimum_temperature_k",
@@ -184,7 +195,11 @@ class MovingBoundaryModel:
         )
         if minimum_temperature_k is None or not isfinite(float(minimum_temperature_k)):
             return maximum
-        saturation_k = self.properties.saturation_temperature(high_pressure_pa, 0.0)
+        if saturation_k is None:
+            saturation_k = self.properties.saturation_temperature(
+                high_pressure_pa,
+                0.0,
+            )
         domain_maximum = (
             saturation_k
             - float(minimum_temperature_k)
@@ -221,20 +236,14 @@ class MovingBoundaryModel:
             )
         return min(maximum, domain_maximum)
 
-    def inventory(self, state: MovingBoundaryState) -> Inventory:
+    def _low_side_inventory(
+        self,
+        state: MovingBoundaryState,
+    ) -> tuple[float, float, tuple[float, float]]:
         evap_min = self.config.evaporator.minimum_zone_fraction
-        cond_min = self.config.condenser.minimum_zone_fraction
         evap = normalize_zone_fractions(
             [state.evaporator_two_phase_fraction, 1.0 - state.evaporator_two_phase_fraction],
             evap_min,
-        )
-        condenser = normalize_zone_fractions(
-            [
-                state.condenser_superheat_fraction,
-                state.condenser_two_phase_fraction,
-                1.0 - state.condenser_superheat_fraction - state.condenser_two_phase_fraction,
-            ],
-            cond_min,
         )
 
         low_sat_k = self.properties.saturation_temperature(state.low_pressure_pa, 1.0)
@@ -260,6 +269,21 @@ class MovingBoundaryModel:
         mass, energy = self._volume_inventory(self.config.refrigerant.low_line_volume_m3, low_line)
         low_mass += mass
         low_energy += energy
+        return low_mass, low_energy, evap
+
+    def _high_side_inventory(
+        self,
+        state: MovingBoundaryState,
+    ) -> tuple[float, float, tuple[float, float, float]]:
+        cond_min = self.config.condenser.minimum_zone_fraction
+        condenser = normalize_zone_fractions(
+            [
+                state.condenser_superheat_fraction,
+                state.condenser_two_phase_fraction,
+                1.0 - state.condenser_superheat_fraction - state.condenser_two_phase_fraction,
+            ],
+            cond_min,
+        )
 
         high_sat_k = self.properties.saturation_temperature(state.high_pressure_pa, 0.0)
         high_superheat = self.properties.state_pt(state.high_pressure_pa, high_sat_k + 20.0)
@@ -287,6 +311,11 @@ class MovingBoundaryModel:
         mass, energy = self._volume_inventory(self.config.refrigerant.high_line_volume_m3, high_line)
         high_mass += mass
         high_energy += energy
+        return high_mass, high_energy, condenser
+
+    def inventory(self, state: MovingBoundaryState) -> Inventory:
+        low_mass, low_energy, evap = self._low_side_inventory(state)
+        high_mass, high_energy, condenser = self._high_side_inventory(state)
 
         return Inventory(low_mass, low_energy, high_mass, high_energy, evap, condenser)
 
@@ -309,9 +338,18 @@ class MovingBoundaryModel:
             lower = base.copy()
             upper[index] += step
             lower[index] -= step
-            upper_value = self.inventory(MovingBoundaryState.from_array(upper)).conserved_array()
-            lower_value = self.inventory(MovingBoundaryState.from_array(lower)).conserved_array()
-            jacobian[:, index] = (upper_value - lower_value) / (2.0 * step)
+            upper_state = MovingBoundaryState.from_array(upper)
+            lower_state = MovingBoundaryState.from_array(lower)
+            if index in (0, 2, 3):
+                upper_value = np.asarray(self._low_side_inventory(upper_state)[:2])
+                lower_value = np.asarray(self._low_side_inventory(lower_state)[:2])
+                jacobian[:2, index] = (upper_value - lower_value) / (2.0 * step)
+                jacobian[2:, index] = 0.0
+            else:
+                upper_value = np.asarray(self._high_side_inventory(upper_state)[:2])
+                lower_value = np.asarray(self._high_side_inventory(lower_state)[:2])
+                jacobian[:2, index] = 0.0
+                jacobian[2:, index] = (upper_value - lower_value) / (2.0 * step)
         return jacobian
 
     @staticmethod
@@ -493,12 +531,196 @@ class MovingBoundaryModel:
             target.condenser_two_phase_fraction - state.condenser_two_phase_fraction
         ) / self.zone_time_constant_s
 
+        # Fixed zone targets must also respect their active topology bounds.
+        # The remaining solved thermodynamic states then absorb the balance,
+        # preserving mass and energy rather than clipping a derivative after
+        # the 4x4 solve.
+        zone_bounds = {
+            2: (
+                max(self.config.evaporator.minimum_zone_fraction, 1.0e-4),
+                0.9999,
+                state.evaporator_two_phase_fraction,
+            ),
+            4: (
+                max(self.config.condenser.minimum_zone_fraction, 1.0e-4),
+                0.9997,
+                state.condenser_superheat_fraction,
+            ),
+            5: (
+                max(self.config.condenser.minimum_zone_fraction, 1.0e-4),
+                0.9998 - state.condenser_superheat_fraction,
+                state.condenser_two_phase_fraction,
+            ),
+        }
+        for index, (lower, upper, value) in zone_bounds.items():
+            tolerance = 1.0e-6
+            if (value <= lower + tolerance and derivative[index] < 0.0) or (
+                value >= upper - tolerance and derivative[index] > 0.0
+            ):
+                derivative[index] = 0.0
+
+        condenser_minimum = max(
+            self.config.condenser.minimum_zone_fraction,
+            1.0e-4,
+        )
+        condenser_subcool_fraction = (
+            1.0
+            - state.condenser_superheat_fraction
+            - state.condenser_two_phase_fraction
+        )
+        if (
+            condenser_subcool_fraction <= 2.0 * condenser_minimum + 1.0e-6
+            and derivative[4] + derivative[5] > 0.0
+        ):
+            # The three condenser fractions form one simplex.  At the
+            # disappearing subcool-zone face, motion must be tangent to that
+            # face (d f_sh + d f_tp = 0); clipping the sum after integration
+            # would create a finite inventory jump.
+            tangent_two_phase_rate = -derivative[4]
+            if (
+                state.condenser_two_phase_fraction
+                <= condenser_minimum + 1.0e-6
+                and tangent_two_phase_rate < 0.0
+            ):
+                derivative[4] = 0.0
+                derivative[5] = 0.0
+            else:
+                derivative[5] = tangent_two_phase_rate
+
         balance = self._balance_vector(flows, evaporator_heat_w, condenser_heat_w)
         fixed_contribution = jacobian[:, self._ZONE_INDICES] @ derivative[list(self._ZONE_INDICES)]
         matrix = jacobian[:, self._SOLVED_INDICES]
         rhs = balance - fixed_contribution
         solved = self._solve_scaled_mass_matrix(matrix, rhs)
         derivative[list(self._SOLVED_INDICES)] = solved
+
+        # When superheat or subcool magnitude vanishes, continuing to solve its
+        # outward derivative makes the hidden integrator state diverge while
+        # property calls see a clipped value.  Switch the fourth balance
+        # coordinate to the corresponding moving phase boundary.  This is the
+        # reduced-model active topology used until the magnitude can recover.
+        maximum_superheat_k = self.maximum_superheat_k(state.low_pressure_pa)
+        maximum_subcool_k = self.maximum_subcool_k(state.high_pressure_pa)
+        constrain_superheat = bool(
+            (
+                state.evaporator_superheat_k <= 0.1005
+                and derivative[3] < 0.0
+            )
+            or (
+                state.evaporator_superheat_k >= maximum_superheat_k - 1.0e-3
+                and derivative[3] > 0.0
+            )
+        )
+        constrain_subcool = bool(
+            (
+                state.condenser_subcool_k <= 0.101
+                and derivative[6] < -1.0e-5
+            )
+            or (
+                state.condenser_subcool_k >= maximum_subcool_k - 1.0e-3
+                and derivative[6] > 0.0
+            )
+        )
+        if constrain_superheat or constrain_subcool:
+            matrix_columns = [jacobian[:, 0], jacobian[:, 1]]
+            fixed_derivative = np.zeros(7, dtype=float)
+            if constrain_superheat:
+                derivative[3] = 0.0
+                matrix_columns.append(jacobian[:, 2])
+            else:
+                fixed_derivative[2] = derivative[2]
+                matrix_columns.append(jacobian[:, 3])
+            if constrain_subcool:
+                derivative[6] = 0.0
+                # With no independent subcool magnitude, the condenser has
+                # two active thermodynamic zones.  Solve their internal
+                # boundary motion while keeping their combined fraction
+                # constant: d(f_sh) = -d(f_tp).  The corresponding conserved
+                # inventory column is J_sh - J_tp.
+                matrix_columns.append(jacobian[:, 4] - jacobian[:, 5])
+            else:
+                fixed_derivative[4] = derivative[4]
+                fixed_derivative[5] = derivative[5]
+                matrix_columns.append(jacobian[:, 6])
+            fixed_contribution = jacobian @ fixed_derivative
+            solved = self._solve_scaled_mass_matrix(
+                np.column_stack(matrix_columns),
+                balance - fixed_contribution,
+            )
+            high_coordinate = "subcool"
+            if constrain_subcool:
+                high_coordinate = "distribution"
+                candidate_superheat_rate = float(solved[3])
+                candidate_two_phase_rate = -candidate_superheat_rate
+                condenser_minimum = max(
+                    self.config.condenser.minimum_zone_fraction,
+                    1.0e-4,
+                )
+                condenser_superheat_upper = 0.9997
+                condenser_two_phase_upper = (
+                    0.9998 - state.condenser_superheat_fraction
+                )
+                two_phase_outward = bool(
+                    (
+                        state.condenser_two_phase_fraction
+                        <= condenser_minimum
+                        + max(5.0e-6, 0.05 * condenser_minimum)
+                        and candidate_two_phase_rate < -1.0e-7
+                    )
+                    or (
+                        state.condenser_two_phase_fraction
+                        >= condenser_two_phase_upper - 1.0e-6
+                        and candidate_two_phase_rate > 0.0
+                    )
+                )
+                superheat_outward = bool(
+                    (
+                        state.condenser_superheat_fraction
+                        <= condenser_minimum + 1.0e-6
+                        and candidate_superheat_rate < 0.0
+                    )
+                    or (
+                        state.condenser_superheat_fraction
+                        >= condenser_superheat_upper - 1.0e-6
+                        and candidate_superheat_rate > 0.0
+                    )
+                )
+                if two_phase_outward or superheat_outward:
+                    # At a second active zone boundary, solve the remaining
+                    # feasible condenser fraction directly.  The absent
+                    # fraction and subcool magnitude both stay fixed.
+                    high_coordinate = (
+                        "superheat_fraction"
+                        if two_phase_outward
+                        else "two_phase_fraction"
+                    )
+                    matrix_columns[-1] = (
+                        jacobian[:, 4]
+                        if high_coordinate == "superheat_fraction"
+                        else jacobian[:, 5]
+                    )
+                    solved = self._solve_scaled_mass_matrix(
+                        np.column_stack(matrix_columns),
+                        balance - fixed_contribution,
+                    )
+            derivative[0] = solved[0]
+            derivative[1] = solved[1]
+            if constrain_superheat:
+                derivative[2] = solved[2]
+            else:
+                derivative[3] = solved[2]
+            if constrain_subcool:
+                if high_coordinate == "distribution":
+                    derivative[4] = solved[3]
+                    derivative[5] = -solved[3]
+                elif high_coordinate == "superheat_fraction":
+                    derivative[4] = solved[3]
+                    derivative[5] = 0.0
+                else:
+                    derivative[4] = 0.0
+                    derivative[5] = solved[3]
+            else:
+                derivative[6] = solved[3]
         return MovingBoundaryState.from_array(derivative)
 
     def balance_residuals(

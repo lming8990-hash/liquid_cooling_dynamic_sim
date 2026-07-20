@@ -19,6 +19,8 @@ from liquid_cooling_sim.charts import (
     empirical_zone_cloud_figure,
     flow_actuator_figure,
     has_cycle_point_data,
+    has_load_step_response_data,
+    load_step_response_figure,
     pressure_figure,
     refrigerant_flow_quality_figure,
     refrigerant_pressure_cloud_figure,
@@ -57,6 +59,7 @@ from liquid_cooling_sim.presets import (
 from liquid_cooling_sim.scenarios import (
     COMPLETED_RUN_KPI_KEYS,
     ScenarioBatchResult,
+    assess_load_step_trial,
     build_scenario_specs,
     calculate_kpis,
     resolved_result_event_time_s,
@@ -174,7 +177,7 @@ def _render_status_surface(container, title: str, status: str, level: str) -> No
 
 def _render_run_assessment(assessment: RunAssessment) -> None:
     st.subheader("结果判定矩阵")
-    columns = st.columns(4)
+    columns = st.columns(5)
     _render_status_surface(
         columns[0],
         "数值轨迹完整性",
@@ -198,6 +201,12 @@ def _render_run_assessment(assessment: RunAssessment) -> None:
         "数值质量",
         assessment.numerical_quality_status,
         assessment.numerical_quality_level,
+    )
+    _render_status_surface(
+        columns[4],
+        "物理一致性",
+        assessment.physical_plausibility_status,
+        assessment.physical_plausibility_level,
     )
 
 
@@ -379,6 +388,30 @@ def _whole_system_preset_controls(config: SimulationConfig) -> None:
     )
     selected = preset_info(selected_id)
     st.caption(selected.description)
+    # Streamlit can hot-reload this file while retaining an older imported
+    # ``PresetInfo`` class in ``sys.modules``.  Treat newly added metadata as
+    # optional so a metadata schema update never takes down the whole page;
+    # a process restart will then expose the complete new preset registry.
+    hazard_notice = getattr(selected, "hazard_notice", "")
+    safety_class = getattr(selected, "safety_class", "未声明")
+    hazard_level = getattr(selected, "hazard_level", "warning")
+    model_limitations = getattr(selected, "model_limitations", "")
+    calibration_kind = getattr(selected, "calibration_kind", "synthetic_constrained")
+    if hazard_notice:
+        safety_message = (
+            f"安全分类 {safety_class}：{hazard_notice}"
+        )
+        if hazard_level == "danger":
+            st.error(safety_message)
+        else:
+            st.warning(safety_message)
+    if model_limitations:
+        st.info(f"模型边界：{model_limitations}")
+    if calibration_kind == "property_only":
+        st.warning(
+            "该项为物性兼容候选，不是厂家性能标定；必须用目标机组实测数据"
+            "重新校准充注量、压缩机、EEV、换热器和保护阈值。"
+        )
     st.caption(
         "加载完整预设会原子覆盖充注量、压力保护、EEV、压缩机、换热器 UA、"
         "控制参数及求解配置，不只是更改冷媒名称。"
@@ -437,8 +470,34 @@ def _comparison_row(
         effective_config.tank.setpoint_k,
         event_time_s=event_time_s,
     )
+    run_assessment = assess_result(
+        result,
+        effective_config,
+        spec.id,
+        event_time_s=event_time_s,
+    )
     incomplete = result_is_incomplete(result)
     model_state_limited = bool(result.summary.get("model_state_limit_active", False))
+    load_step_assessment = None
+    if spec.id == ScenarioId.LOAD_STEP:
+        load_step_assessment = assess_load_step_trial(
+            result,
+            effective_config,
+            event_time_s,
+        )
+        result.summary.update(load_step_assessment.summary_fields())
+        kpis["recovery_time_s"] = (
+            load_step_assessment.recovery_time_s
+            if load_step_assessment.trial_valid
+            else float("nan")
+        )
+        result.summary["recovery_time_s"] = kpis["recovery_time_s"]
+        if not load_step_assessment.iae_eligible:
+            kpis["iae_k_s"] = float("nan")
+            kpis["recovery_time_s"] = float("nan")
+            result.summary["iae_k_s"] = float("nan")
+        if not load_step_assessment.eev_conclusion_eligible:
+            kpis["valve_travel"] = float("nan")
     if incomplete:
         kpis = {key: float("nan") for key in COMPLETED_RUN_KPI_KEYS}
     end_time_s = (
@@ -446,23 +505,64 @@ def _comparison_row(
         if not result.time_series.empty
         else float("nan")
     )
+    if incomplete:
+        display_status = "未完成（仅部分轨迹诊断）"
+    elif load_step_assessment is not None and not load_step_assessment.trial_valid:
+        display_status = "试验无效（不是性能不合格）"
+    elif run_assessment.physical_plausibility_passed is False:
+        display_status = "完成（持续运行物理门槛未通过）"
+    elif model_state_limited:
+        display_status = "完成（触发模型限幅，仅定性）"
+    elif (
+        load_step_assessment is not None
+        and load_step_assessment.response_passed is not True
+    ):
+        display_status = "完成（有效试验，动态响应未达门槛）"
+    elif load_step_assessment is not None:
+        display_status = {
+            "new_steady_state_reached": "完成（已达到负载后新热平衡）",
+            "short_term_buffered_containment": "完成（仅短时带内抑制，未到新稳态）",
+            "temperature_recovered_thermal_unsettled": "完成（水温已回带，热平衡未收敛）",
+            "capacity_limited_within_model": "完成（当前模型内容量受限）",
+            "cycle_state_not_physical": "完成（循环状态物理门槛未通过）",
+            "terminal_window_insufficient": "完成（新稳态观察窗口不足）",
+            "steady_state_fields_missing": "完成（缺少新稳态判定字段）",
+        }.get(
+            load_step_assessment.new_steady_state_status,
+            "完成（尚未达到负载后新稳态）",
+        )
+    elif run_assessment.goal_level == "incomplete":
+        display_status = "完成（场景目标证据不足，不可判定）"
+    elif run_assessment.goal_level == "attention":
+        display_status = "完成（场景目标未完全达成）"
+    elif run_assessment.goal_level == "within":
+        display_status = "完成（场景目标已验证）"
+    else:
+        display_status = "完成"
     return {
         "工况": label,
         "成功": result.diagnostics.success,
         "完成": not incomplete,
         "模型状态限幅": model_state_limited,
-        "状态": (
-            "未完成（仅部分轨迹诊断）"
-            if incomplete
-            else (
-                "完成（触发模型限幅，仅定性）"
-                if model_state_limited
-                else "完成"
-            )
-        ),
+        "物理一致性通过": run_assessment.physical_plausibility_passed,
+        "物理一致性状态": run_assessment.physical_plausibility_status,
+        "场景目标级别": run_assessment.goal_level,
+        "场景目标判定": run_assessment.goal_status,
+        "状态": display_status,
         "末次记录/s": end_time_s,
         "请求时长/s": effective_config.solver.duration_s,
         "事件时间/s": event_time_s if event_time_s is not None else float("nan"),
+        "独立低温分析预设": bool(
+            spec.independent_low_temperature_preset_id is not None
+        ),
+        "低温分析预设ID": spec.independent_low_temperature_preset_id,
+        "输入配置充注量/kg": float(config.refrigerant.charge_kg),
+        "本工况有效充注量/kg": float(effective_config.refrigerant.charge_kg),
+        "工况边界说明": (
+            "独立低温分析；非当前整机同充注量延拓"
+            if spec.independent_low_temperature_preset_id is not None
+            else "当前配置"
+        ),
         "求解器消息": result.diagnostics.message,
         "求解器": result.diagnostics.method,
         "首次进带/s": kpis["first_band_time_s"],
@@ -476,6 +576,45 @@ def _comparison_row(
         "质量漂移/%": 100.0 * result.diagnostics.mass_drift_fraction,
         "能量残差/%": 100.0 * result.diagnostics.energy_residual_fraction,
         "计算时间/s": result.diagnostics.runtime_s,
+        **(
+            {
+                "负载阶跃试验有效": load_step_assessment.trial_valid,
+                "阶跃前基线通过": load_step_assessment.baseline_passed,
+                "阶跃时压缩机在线": (
+                    load_step_assessment.event_compressor_online_passed
+                ),
+                "投影前数值质量通过": (
+                    load_step_assessment.numerical_quality_passed
+                ),
+                "动态制冷响应通过": load_step_assessment.response_passed,
+                "PID需求增量": load_step_assessment.pid_output_rise,
+                "蒸发能力增量/W": (
+                    load_step_assessment.evaporator_capacity_rise_w
+                ),
+                "压缩机冷媒流量增量/(kg/s)": (
+                    load_step_assessment.compressor_mass_flow_rise_kg_s
+                ),
+                "峰值/回带状态": load_step_assessment.recovery_status,
+                "负载后新稳态通过": (
+                    load_step_assessment.new_steady_state_passed
+                ),
+                "负载后新稳态状态": (
+                    load_step_assessment.new_steady_state_status
+                ),
+                "末窗负载温升/(K/min)": (
+                    load_step_assessment.terminal_load_temperature_slope_k_s
+                    * 60.0
+                ),
+                "末窗蒸发能力/热输入": (
+                    load_step_assessment.terminal_evaporator_capacity_ratio
+                ),
+                "末窗负载储热占比": (
+                    load_step_assessment.terminal_load_storage_fraction
+                ),
+            }
+            if load_step_assessment is not None
+            else {}
+        ),
     }
 
 
@@ -591,6 +730,22 @@ def _show_run(
     right.plotly_chart(figures[1], width="stretch")
     left.plotly_chart(figures[2], width="stretch")
     right.plotly_chart(figures[3], width="stretch")
+    if scenario_id == ScenarioId.LOAD_STEP:
+        st.markdown("#### 负载阶跃闭环响应证据")
+        st.caption(
+            "同一时间轴核对热负载、主水温 PID、独立 EEV 过热度目标、压缩机能力/转速、"
+            "冷媒质量流量及热量去向。"
+            "只有阶跃前基线、阶跃时压缩机在线以及投影前守恒门禁全部通过后，"
+            "这些增量才可用于 IAE 和温度回带评价；持续负载能力与稳态 EEV 结论还必须通过末端新热平衡门槛。"
+        )
+        if has_load_step_response_data(frame):
+            st.plotly_chart(
+                load_step_response_figure(frame, units, event_time_s),
+                width="stretch",
+                key="result_load_step_response_chart",
+            )
+        else:
+            st.info("该结果缺少闭环响应证据字段；请用当前版本重新运行负载突变场景。")
     st.markdown("#### 制冷循环点位分析")
     st.caption(
         "以下为冷媒集总状态点，不是管壁温度、传感器实测值或 CFD 空间场。"
@@ -652,6 +807,7 @@ def _show_run(
             "整机模块按 P1–P4 独立热力状态去重；压力按高低压侧合并，"
             "EEV 比焓按等焓节流合并。单一部件模块只显示所选部件的有效进出口状态。"
             "选择温度时，蒸发器出口过热度和冷凝器出口过冷度使用右轴叠加，"
+            "两者均按实际点位温度相对露点/泡点计算为有符号温差，允许为负；"
             "温差单位固定为 ℃，不按绝对温标做偏置换算。"
         )
         cycle_figure = cycle_point_detail_figure(
@@ -687,29 +843,50 @@ def _show_run(
     else:
         st.info("该结果生成于制冷循环点位字段升级前，请重新运行该工况以生成点位曲线。")
     with st.expander("过热度、过冷度与锁定状态"):
-        table = frame[
-            [
+        detail_columns = [
                 "time_s",
                 "superheat_k",
                 "subcool_k",
+                *(
+                    [
+                        "eev_superheat_setpoint_k",
+                        "eev_target_opening",
+                        "eev_opening",
+                        "eev_low_superheat_override_active",
+                        "eev_control_mode",
+                    ]
+                    if "eev_control_mode" in frame
+                    else []
+                ),
                 "compressor_request",
                 "compressor_running",
                 "compressor_request_blocked",
                 "compressor_lockout_remaining_s",
                 "alarms",
-            ]
-        ].copy()
+        ]
+        table = frame[detail_columns].copy()
         table["time_s"] = units.time_from_s(table["time_s"])
         table["superheat_k"] = units.temperature_delta_from_k(table["superheat_k"])
         table["subcool_k"] = units.temperature_delta_from_k(table["subcool_k"])
+        if "eev_superheat_setpoint_k" in table:
+            table["eev_superheat_setpoint_k"] = units.temperature_delta_from_k(
+                table["eev_superheat_setpoint_k"]
+            )
+            table["eev_target_opening"] *= 100.0
+            table["eev_opening"] *= 100.0
         table["compressor_lockout_remaining_s"] = units.time_from_s(
             table["compressor_lockout_remaining_s"]
         )
         table = table.rename(
             columns={
                 "time_s": f"时间/{units.time}",
-                "superheat_k": f"过热度/{units.temperature_delta_label}",
-                "subcool_k": f"过冷度/{units.temperature_delta_label}",
+                "superheat_k": f"计算过热度（有符号）/{units.temperature_delta_label}",
+                "subcool_k": f"计算过冷度（有符号）/{units.temperature_delta_label}",
+                "eev_superheat_setpoint_k": f"过热度设定/{units.temperature_delta_label}",
+                "eev_target_opening": "EEV 目标开度/%",
+                "eev_opening": "EEV 实际开度/%",
+                "eev_low_superheat_override_active": "低过热否决",
+                "eev_control_mode": "EEV 控制模式",
                 "compressor_request": "压缩机请求",
                 "compressor_running": "压缩机运行",
                 "compressor_request_blocked": "请求被锁定",
@@ -760,10 +937,37 @@ def _parameter_page(config: SimulationConfig) -> None:
         coolant = c3.text_input("冷却液（CoolProp 名称）", config.coolant.name)
         duration_s = c3.number_input("仿真时长 / s", value=config.solver.duration_s)
 
+        normalized_refrigerant = refrigerant.strip().upper()
+        if normalized_refrigerant == "R77":
+            st.error("R77 不是有效冷媒编号；若你指二氧化碳，请明确选择 R744（CO₂）。")
+        elif normalized_refrigerant in {"R32", "R454C", "R454C.MIX"}:
+            st.warning(
+                f"{normalized_refrigerant} 为 A2L 可燃冷媒；本模型不覆盖泄漏、"
+                "点火、通风、探测或法规充注限值。"
+            )
+        elif normalized_refrigerant in {"R290", "PROPANE"}:
+            st.error(
+                "R290 为 A3 高度可燃冷媒，仅用于仿真分析；不得据此判定真实设备安全或充注限值。"
+            )
+        elif normalized_refrigerant in {"R744", "CO2", "CARBONDIOXIDE"}:
+            st.warning(
+                "R744（二氧化碳）为 A1，但具有高系统压力和泄漏缺氧风险。"
+                "当前整机模型只支持临界点以下的亚临界冷凝，不支持跨临界气体冷却器循环。"
+            )
+        elif normalized_refrigerant in {"R717", "NH3", "AMMONIA"}:
+            st.error(
+                "R717（氨）为 B2L，具有较高毒性并具有可燃性；本模型不覆盖泄漏暴露、"
+                "通风探测、紧急泄压或材料兼容。"
+            )
+
         st.warning(
             "更改 CoolProp 冷媒名称只会切换物性后端，不会自动重标定充注量、压力阈值、"
-            "EEV、压缩机或换热器 UA。需要 R410A 时请优先加载上方完整标定预设；"
+            "EEV、压缩机或换热器 UA。需要内置冷媒时请优先加载上方对应的完整预设；"
             "若出现冷媒模型状态限幅，限幅后的阶段仅可做定性趋势分析。"
+        )
+        st.info(
+            "内置新增冷媒：R32、R290、R454C 和 R744（CO₂）。R77 不是有效的"
+            "CoolProp/ASHRAE 冷媒编号；若你指二氧化碳，请明确选择 R744，程序不会自动替换。"
         )
         st.warning(
             "更改 CoolProp 冷却液名称不会推断冻结点、参考压力或后备密度/比热；"
@@ -828,6 +1032,11 @@ def _parameter_page(config: SimulationConfig) -> None:
                     value=config.refrigerant.high_line_volume_m3 * 1000.0,
                     step=0.1,
                 )
+                maximum_condenser_subcool_k = p1.number_input(
+                    "冷凝器最大过冷度 / ℃",
+                    value=config.refrigerant.maximum_condenser_subcool_k,
+                    step=0.5,
+                )
                 low_pressure_trip_bar = p2.number_input(
                     "低压保护阈值 / bar(a)",
                     value=config.refrigerant.low_pressure_trip_pa / 100_000.0,
@@ -851,6 +1060,13 @@ def _parameter_page(config: SimulationConfig) -> None:
                     value=(
                         config.refrigerant.running_initial_high_pressure_pa
                         / 100_000.0
+                    ),
+                    step=0.1,
+                )
+                minimum_condenser_outlet_approach_k = p3.number_input(
+                    "冷凝器出口最低环境温差 / ℃",
+                    value=(
+                        config.refrigerant.minimum_condenser_outlet_approach_k
                     ),
                     step=0.1,
                 )
@@ -882,11 +1098,68 @@ def _parameter_page(config: SimulationConfig) -> None:
                     value=config.valves.maximum_rate_per_s * 100.0,
                     step=0.1,
                 )
-                st.info(
-                    "当前模型的 EEV 目标开度由主温度 PID 映射，不是独立过热度闭环。"
-                    "启动时开度接近 100% 首先表示制冷需求饱和，不能单凭开度判定阀偏小；"
-                    "还应同时检查过热度、压差以及 EEV/压缩机质量流量。"
+                sh_control = config.controller.eev_superheat
+                eev_superheat_enabled = st.checkbox(
+                    "启用独立 EEV 过热度控制与低过热关阀否决",
+                    value=sh_control.enabled,
                 )
+                sh1, sh2, sh3 = st.columns(3)
+                eev_superheat_setpoint_k = sh1.number_input(
+                    "过热度设定 / ℃",
+                    value=sh_control.setpoint_k,
+                    step=0.1,
+                )
+                eev_superheat_kp = sh1.number_input(
+                    "EEV 过热度 Kp / ℃⁻¹",
+                    value=sh_control.kp_per_k,
+                    step=0.005,
+                    format="%.5f",
+                )
+                eev_superheat_ki = sh1.number_input(
+                    "EEV 过热度 Ki / (℃·s)⁻¹",
+                    value=sh_control.ki_per_k_s,
+                    step=0.0005,
+                    format="%.6f",
+                )
+                eev_low_superheat_close_k = sh2.number_input(
+                    "低过热关阀阈值 / ℃",
+                    value=sh_control.low_superheat_close_k,
+                    step=0.1,
+                )
+                eev_low_superheat_reopen_k = sh2.number_input(
+                    "低过热恢复阈值 / ℃",
+                    value=sh_control.low_superheat_reopen_k,
+                    step=0.1,
+                )
+                eev_startup_opening_percent = sh2.number_input(
+                    "启动预置开度 / %",
+                    value=sh_control.startup_opening * 100.0,
+                    step=1.0,
+                )
+                eev_minimum_opening_percent = sh3.number_input(
+                    "EEV 最小运行开度 / %",
+                    value=sh_control.minimum_opening * 100.0,
+                    step=1.0,
+                )
+                eev_maximum_opening_percent = sh3.number_input(
+                    "EEV 最大运行开度 / %",
+                    value=sh_control.maximum_opening * 100.0,
+                    step=1.0,
+                )
+                eev_startup_hold_s = sh3.number_input(
+                    "EEV 启动预置保持 / s",
+                    value=sh_control.startup_hold_s,
+                    step=1.0,
+                )
+                if eev_superheat_enabled:
+                    st.success(
+                        "EEV 已与水温 PID 解耦：水温 PID 调压缩机能力，EEV 独立维持过热度；"
+                        "低过热度关阀否决和安全保护拥有最终权限。"
+                    )
+                else:
+                    st.warning(
+                        "独立过热度控制已禁用，EEV 仍由主温度 PID 映射；该模式仅保留旧预设兼容性。"
+                    )
                 st.caption(
                     "这里的流量系数是集总阀模型的等效面积系数，不等同于厂家目录 Cv/Kv。"
                 )
@@ -907,6 +1180,17 @@ def _parameter_page(config: SimulationConfig) -> None:
                     "压缩机升速时间 / s",
                     value=config.compressor.speed_ramp_s,
                     step=0.1,
+                )
+                compressor_minimum_speed_percent = c1_advanced.number_input(
+                    "压缩机最低转速比例 / %",
+                    min_value=1.0,
+                    max_value=100.0,
+                    value=config.compressor.minimum_speed_fraction * 100.0,
+                    step=1.0,
+                    help=(
+                        "仅表示本简化变速容量模型的最低稳定转速。"
+                        "各整机快照会独立锁定该值；它不是压缩机厂家允许的最低频率。"
+                    ),
                 )
                 compressor_volumetric_efficiency_percent = (
                     c2_advanced.number_input(
@@ -1089,10 +1373,24 @@ def _parameter_page(config: SimulationConfig) -> None:
             "high_pressure_trip_bar": high_pressure_trip_bar,
             "running_low_pressure_bar": running_low_pressure_bar,
             "running_high_pressure_bar": running_high_pressure_bar,
+            "maximum_condenser_subcool_k": maximum_condenser_subcool_k,
+            "minimum_condenser_outlet_approach_k": (
+                minimum_condenser_outlet_approach_k
+            ),
             "eev_flow_coefficient_micro_m2": eev_flow_coefficient_micro_m2,
             "eev_leakage_percent": eev_leakage_percent,
             "valve_time_constant_s": valve_time_constant_s,
             "valve_max_rate_percent_s": valve_max_rate_percent_s,
+            "eev_superheat_enabled": eev_superheat_enabled,
+            "eev_superheat_setpoint_k": eev_superheat_setpoint_k,
+            "eev_superheat_kp": eev_superheat_kp,
+            "eev_superheat_ki": eev_superheat_ki,
+            "eev_low_superheat_close_k": eev_low_superheat_close_k,
+            "eev_low_superheat_reopen_k": eev_low_superheat_reopen_k,
+            "eev_startup_opening_percent": eev_startup_opening_percent,
+            "eev_minimum_opening_percent": eev_minimum_opening_percent,
+            "eev_maximum_opening_percent": eev_maximum_opening_percent,
+            "eev_startup_hold_s": eev_startup_hold_s,
             "compressor_displacement_cm3_rev": compressor_displacement_cm3_rev,
             "compressor_speed_rpm": compressor_speed_rpm,
             "compressor_volumetric_efficiency_percent": (
@@ -1105,6 +1403,7 @@ def _parameter_page(config: SimulationConfig) -> None:
                 compressor_mechanical_efficiency_percent
             ),
             "compressor_speed_ramp_s": compressor_speed_ramp_s,
+            "compressor_minimum_speed_percent": compressor_minimum_speed_percent,
             "compressor_capacity_multiplier": compressor_capacity_multiplier,
             "evaporator_refrigerant_volume_l": evaporator_refrigerant_volume_l,
             "evaporator_wall_capacity_kj_k": evaporator_wall_capacity_kj_k,
@@ -1191,15 +1490,30 @@ def _scenario_page(config: SimulationConfig) -> None:
     )
     descriptions = {
         ScenarioId.STARTUP_COOLDOWN: "暖机停机状态启动；首次进带及连续 300 s 停留均按保存样本评估。",
-        ScenarioId.LOAD_STEP: "默认在中点施加 50% → 100% 名义热负载阶跃。",
+        ScenarioId.LOAD_STEP: (
+            "默认施加 50% → 100% 名义热负载阶跃；仿真时长达到 180 s 时固定在 90 s，"
+            "短工况使用中点。报告先验证 30 s 闭环基线和阶跃时压缩机在线状态，再用末端 60 s "
+            "检查负载温升、热量去向、储热、执行器和冷媒库存是否真正达到新稳态。"
+        ),
         ScenarioId.TANK_SWEEP: "比较标称水箱容积的 0.5×、1×、2×、4×。",
-        ScenarioId.COMPRESSOR_LOCKOUT: "比较最小开停时间的 0.5×、1×、2×，并记录请求、实际状态与锁定剩余时间。",
+        ScenarioId.COMPRESSOR_LOCKOUT: (
+            "比较最小开停时间的 0.5×、1×、2×。本场景为隔离验证锁定逻辑，向同一状态机注入明确标记的方波启停请求；"
+            "温度 PID 仍计算热力执行器，安全保护仍拥有最终否决权。请对照请求、实际状态与锁定剩余时间，"
+            "不要把该人工请求波形解释为真实机组自然负载循环。"
+        ),
         ScenarioId.PID_COMPARE: "比较保守、基准与激进三组 PID 倍率。",
-        ScenarioId.LOW_FLOW_FREEZE: "系统阻力阶跃使流量约降至 40%，对比保护启用和仅仿真分析的保护禁用。",
+        ScenarioId.LOW_FLOW_FREEZE: (
+            "系统阻力阶跃使流量约降至 40%，对比保护启用和仅仿真分析的保护禁用。"
+            "仅对 R134a/R410A，本场景会显式加载可导出的独立低温风险演示标定；它不是当前整机"
+            "在同一充注量下向低温工况的延拓。R32、R290、R454C、R744 及其他冷媒均不套用该覆盖值。"
+        ),
     }
     st.info(descriptions[scenario_id])
     if scenario_id == ScenarioId.LOW_FLOW_FREEZE:
-        st.error("保护禁用结果仅用于分析模型风险，不代表允许绕过真实机组保护。")
+        st.error(
+            "保护禁用结果仅用于分析模型风险，不代表允许绕过真实机组保护。"
+            "冻结裕量仍为正时只能表述为风险上升，不能表述为已经冻结。"
+        )
     units = _result_unit_controls()
     protection_run_confirmed = True
     if not config.protection.enabled:
@@ -1354,7 +1668,9 @@ def _report_page(config: SimulationConfig) -> None:
 
     report = build_technical_report(batch, batch_config, label, units)
     result = batch.runs[label]
-    effective_config = build_effective_config(batch_config, batch.specs[label])
+    spec = batch.specs[label]
+    effective_config = build_effective_config(batch_config, spec)
+    event_time_s = resolved_result_event_time_s(result, spec)
 
     st.header(report.title)
     _render_run_assessment(report.assessment)
@@ -1362,6 +1678,7 @@ def _report_page(config: SimulationConfig) -> None:
     if (
         report.assessment.protection_level == "risk"
         or report.assessment.numerical_quality_level == "risk"
+        or report.assessment.physical_plausibility_level == "risk"
     ):
         st.error(f"仿真内阈值判定：{report.verdict}")
     elif any(
@@ -1371,6 +1688,7 @@ def _report_page(config: SimulationConfig) -> None:
             report.assessment.goal_level,
             report.assessment.protection_level,
             report.assessment.numerical_quality_level,
+            report.assessment.physical_plausibility_level,
         )
     ):
         st.warning(f"仿真内阈值判定：{report.verdict}")
@@ -1410,6 +1728,23 @@ def _report_page(config: SimulationConfig) -> None:
             "是否保护动作仍以事件记录和离散控制判定为准。"
         )
         st.plotly_chart(pressure_figure(result.time_series, units), width="stretch")
+        if batch.scenario_id == ScenarioId.LOAD_STEP:
+            st.markdown(
+                "**闭环响应证据。** 下图把负载、蒸发器制冷能力、PID、压缩机转速和冷媒流量"
+                "放在同一事件时间轴上，用于核对报告中的阶跃响应判定。"
+            )
+            if has_load_step_response_data(result.time_series):
+                st.plotly_chart(
+                    load_step_response_figure(
+                        result.time_series,
+                        units,
+                        event_time_s,
+                    ),
+                    width="stretch",
+                    key="report_load_step_response_chart",
+                )
+            else:
+                st.info("该结果缺少闭环响应证据字段；请用当前版本重新运行负载突变场景。")
         st.caption("图形说明：压力均为绝对压力；当前模型未经过厂家压力曲线标定。")
         if has_cycle_point_data(result.time_series):
             st.markdown(

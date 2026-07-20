@@ -2,29 +2,30 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from math import isfinite
 
 import numpy as np
 
 from .config import ScenarioId, SimulationConfig
 from .display_units import DisplayUnits
-from .engine import SimulationResult, build_effective_config
+from .engine import EventRecord, SimulationResult, build_effective_config
 from .scenarios import (
+    CHARGE_ERROR_LIMIT_FRACTION,
+    ENERGY_RESIDUAL_LIMIT_FRACTION,
+    MASS_DRIFT_LIMIT_FRACTION,
+    PRE_PROJECTION_ENERGY_LIMIT_FRACTION,
+    PRE_PROJECTION_MASS_LIMIT_FRACTION,
+    PROJECTION_CORRECTION_NORM_LIMIT,
+    LoadStepTrialAssessment,
     ScenarioBatchResult,
+    assess_load_step_trial,
     calculate_kpis,
     resolved_result_event_time_s,
     result_is_incomplete,
 )
 from .ui import scenario_display_name
-
-
-MASS_DRIFT_LIMIT_FRACTION = 1.0e-4
-ENERGY_RESIDUAL_LIMIT_FRACTION = 2.0e-3
-CHARGE_ERROR_LIMIT_FRACTION = 2.0e-4
-PRE_PROJECTION_MASS_LIMIT_FRACTION = 1.0e-2
-PRE_PROJECTION_ENERGY_LIMIT_FRACTION = 1.0e-2
-PROJECTION_CORRECTION_NORM_LIMIT = 5.0e-1
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,7 +38,7 @@ class ReportFinding:
 
 @dataclass(frozen=True, slots=True)
 class RunAssessment:
-    """Four independent result-status dimensions used by both UI and reports."""
+    """Independent result-status dimensions used by both UI and reports."""
 
     trajectory_status: str
     trajectory_level: str
@@ -48,6 +49,28 @@ class RunAssessment:
     numerical_quality_status: str
     numerical_quality_level: str
     numerical_quality_passed: bool | None
+    physical_plausibility_status: str
+    physical_plausibility_level: str
+    physical_plausibility_passed: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class CyclePhysicalAssessment:
+    """First-principles checks over the latest continuous refrigerant-flow window."""
+
+    status: str
+    level: str
+    passed: bool | None
+    window_start_s: float
+    window_end_s: float
+    window_duration_s: float
+    transient_minimum_condenser_approach_k: float
+    sustained_minimum_condenser_approach_k: float
+    transient_minimum_superheat_k: float
+    sustained_minimum_superheat_k: float
+    sustained_two_phase_quality_fraction: float
+    sustained_condenser_rejection_w: float
+    transient_excursion_recovered: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +100,7 @@ class TechnicalInterpretationReport:
             f"| 场景目标达成度 | {self.assessment.goal_status} |",
             f"| 保护观察 | {self.assessment.protection_status} |",
             f"| 数值质量 | {self.assessment.numerical_quality_status} |",
+            f"| 物理一致性 | {self.assessment.physical_plausibility_status} |",
             "",
             "## 技术摘要",
             "",
@@ -129,12 +153,895 @@ def _format_number(value: float, unit: str, digits: int = 2) -> str:
     return f"{value:.{digits}f} {unit}".strip()
 
 
+def _load_step_recovery_label(status: str) -> str:
+    return {
+        "not_evaluated_invalid_trial": "试验无效，未评价",
+        "response_fields_missing": "响应字段缺失",
+        "response_window_incomplete": "响应观察窗口不足",
+        "post_event_data_missing": "缺少阶跃后数据",
+        "post_event_data_insufficient": "阶跃后数据不足",
+        "post_event_data_incomplete": "阶跃后温度数据存在缺测，不能判定连续回带",
+        "no_identifiable_excursion": "水温未越出控制带，恢复时间不适用",
+        "contained_within_control_band_after_peak": (
+            "形成可辨识带内峰值后回落，全程未越带，传统恢复时间不适用"
+        ),
+        "peak_not_yet_observed": "尚未观察到温度峰值",
+        "returned_to_band_without_required_dwell": "已回带但连续保持不足 60 s",
+        "not_recovered_within_window": "观察窗口内未回到控制带",
+        "recovered_with_continuous_dwell": "峰后回带并连续保持 60 s",
+    }.get(status, status)
+
+
 def _flow_ratio(frame, config: SimulationConfig) -> np.ndarray:
     if "flow_m3_s" in frame:
         flow_m3_s = frame["flow_m3_s"].to_numpy(dtype=float)
-    else:
+    elif "flow_l_min" in frame:
         flow_m3_s = frame["flow_l_min"].to_numpy(dtype=float) / 60_000.0
+    else:
+        return np.full(len(frame), np.nan, dtype=float)
     return flow_m3_s / config.pump.nominal_flow_m3_s
+
+
+_CYCLE_PHYSICAL_WINDOW_S = 60.0
+_CYCLE_PHYSICAL_MIN_DURATION_S = 10.0
+_CYCLE_PHYSICAL_MIN_SAMPLES = 3
+_CYCLE_PHYSICAL_MIN_EVIDENCE_COVERAGE = 0.95
+_REFRIGERANT_FLOW_EPS_KG_S = 1.0e-9
+_SUPERHEAT_MODEL_BOUNDARY_K = 0.101
+_SAFETY_INTERVENTION_CODES = frozenset(
+    {
+        "sensor_fault",
+        "low_flow_trip",
+        "freeze_trip",
+        "low_pressure_trip",
+        "high_pressure_trip",
+        "safety_trip",
+        "protection_latched",
+    }
+)
+_LOW_FLOW_MEANINGFUL_MARGIN_DROP_K = 0.2
+
+
+def _nan_cycle_physical_assessment(
+    status: str,
+    level: str,
+) -> CyclePhysicalAssessment:
+    return CyclePhysicalAssessment(
+        status=status,
+        level=level,
+        passed=None,
+        window_start_s=float("nan"),
+        window_end_s=float("nan"),
+        window_duration_s=float("nan"),
+        transient_minimum_condenser_approach_k=float("nan"),
+        sustained_minimum_condenser_approach_k=float("nan"),
+        transient_minimum_superheat_k=float("nan"),
+        sustained_minimum_superheat_k=float("nan"),
+        sustained_two_phase_quality_fraction=float("nan"),
+        sustained_condenser_rejection_w=float("nan"),
+        transient_excursion_recovered=False,
+    )
+
+
+def assess_cycle_physical_plausibility(
+    frame,
+    config: SimulationConfig,
+    events: Sequence[EventRecord] | None = None,
+    summary: Mapping[str, object] | None = None,
+) -> CyclePhysicalAssessment:
+    """Separate recoverable startup excursions from sustained cycle contradictions.
+
+    A cold initial refrigerant inventory may temporarily put the condenser outlet
+    below the external heat sink, and the EEV may briefly drive superheat below its
+    control threshold.  Neither transient alone proves that the established cycle
+    is impossible.  The acceptance gate therefore uses the final continuous
+    compressor-flow segment, capped to its last 60 seconds, while preserving the
+    saved full-run extrema as explicit transient evidence.  Low-superheat control
+    events supplement sparse saved output, and valve-outlet quality is evaluated
+    only while the EEV has positive refrigerant flow.
+    """
+
+    if frame.empty:
+        return _nan_cycle_physical_assessment(
+            "不可判定：没有循环时序数据",
+            "incomplete",
+        )
+
+    required = {
+        "time_s",
+        "compressor_path_active",
+        "condenser_outlet_temperature_k",
+        "eev_outlet_vapor_quality",
+        "eev_refrigerant_mass_flow_kg_s",
+        "condenser_air_heat_w",
+    }
+    if config.controller.eev_superheat.enabled:
+        required.add("superheat_k")
+    available_cycle_columns = {
+        "compressor_path_active",
+        "condenser_outlet_temperature_k",
+        "eev_outlet_vapor_quality",
+        "eev_refrigerant_mass_flow_kg_s",
+        "condenser_air_heat_w",
+    } & set(frame.columns)
+    missing = sorted(required - set(frame.columns))
+    if missing:
+        if not available_cycle_columns:
+            return _nan_cycle_physical_assessment(
+                "未提供制冷循环点位，物理一致性未评估",
+                "informational",
+            )
+        return _nan_cycle_physical_assessment(
+            "不可判定：缺少循环物理字段 " + "、".join(missing),
+            "attention",
+        )
+
+    times = frame["time_s"].to_numpy(dtype=float)
+    raw_active = frame["compressor_path_active"].to_numpy(copy=True)
+    if np.issubdtype(raw_active.dtype, np.bool_):
+        active = raw_active.astype(bool, copy=False)
+    else:
+        try:
+            numeric_active = raw_active.astype(float)
+        except (TypeError, ValueError):
+            return _nan_cycle_physical_assessment(
+                "不可判定：compressor_path_active 含非二元值",
+                "attention",
+            )
+        valid_activity = np.isfinite(numeric_active) & (
+            np.isclose(numeric_active, 0.0, rtol=0.0, atol=0.0)
+            | np.isclose(numeric_active, 1.0, rtol=0.0, atol=0.0)
+        )
+        if not bool(np.all(valid_activity)):
+            return _nan_cycle_physical_assessment(
+                "不可判定：compressor_path_active 含缺失或非二元值",
+                "attention",
+            )
+        active = numeric_active == 1.0
+    active &= np.isfinite(times)
+    active_indices = np.flatnonzero(active)
+    if active_indices.size == 0:
+        return _nan_cycle_physical_assessment(
+            "无冷媒流动样本，运行循环物理一致性不适用",
+            "informational",
+        )
+
+    last_index = int(active_indices[-1])
+    first_index = last_index
+    while first_index > 0 and bool(active[first_index - 1]):
+        first_index -= 1
+    continuous_indices = np.arange(first_index, last_index + 1, dtype=int)
+    continuous_times = times[continuous_indices]
+    window_end_s = float(continuous_times[-1])
+    window_start_s = max(
+        float(continuous_times[0]),
+        window_end_s - _CYCLE_PHYSICAL_WINDOW_S,
+    )
+    sustained_indices = continuous_indices[
+        continuous_times >= window_start_s - 1.0e-9
+    ]
+    window_duration_s = float(times[sustained_indices[-1]] - times[sustained_indices[0]])
+
+    condenser_outlet_k = frame["condenser_outlet_temperature_k"].to_numpy(
+        dtype=float
+    )
+    all_active_approach = condenser_outlet_k[active_indices] - config.ambient_temperature_k
+    sustained_approach = condenser_outlet_k[sustained_indices] - config.ambient_temperature_k
+
+    transient_minimum_superheat_k = float("nan")
+    sustained_minimum_superheat_k = float("nan")
+    transient_minimum_subcool_k = float("nan")
+    sustained_minimum_subcool_k = float("nan")
+    if "superheat_k" in frame:
+        superheat = frame["superheat_k"].to_numpy(dtype=float)
+        active_superheat = superheat[active_indices]
+        sustained_superheat = superheat[sustained_indices]
+        finite_active_superheat = active_superheat[np.isfinite(active_superheat)]
+        finite_sustained_superheat = sustained_superheat[
+            np.isfinite(sustained_superheat)
+        ]
+        if finite_active_superheat.size:
+            transient_minimum_superheat_k = float(np.min(finite_active_superheat))
+        if finite_sustained_superheat.size:
+            sustained_minimum_superheat_k = float(np.min(finite_sustained_superheat))
+    if "subcool_k" in frame:
+        subcool = frame["subcool_k"].to_numpy(dtype=float)
+        finite_active_subcool = subcool[active_indices][
+            np.isfinite(subcool[active_indices])
+        ]
+        finite_sustained_subcool = subcool[sustained_indices][
+            np.isfinite(subcool[sustained_indices])
+        ]
+        if finite_active_subcool.size:
+            transient_minimum_subcool_k = float(np.min(finite_active_subcool))
+        if finite_sustained_subcool.size:
+            sustained_minimum_subcool_k = float(np.min(finite_sustained_subcool))
+
+    quality = frame["eev_outlet_vapor_quality"].to_numpy(dtype=float)
+    eev_mass_flow = frame["eev_refrigerant_mass_flow_kg_s"].to_numpy(dtype=float)
+    sustained_eev_flow = eev_mass_flow[sustained_indices]
+    positive_eev_flow = (
+        np.isfinite(sustained_eev_flow)
+        & (sustained_eev_flow > _REFRIGERANT_FLOW_EPS_KG_S)
+    )
+    flowing_quality = quality[sustained_indices][positive_eev_flow]
+    sustained_quality_fraction = (
+        float(
+            np.mean(
+                np.isfinite(flowing_quality)
+                & (flowing_quality > 1.0e-6)
+                & (flowing_quality < 1.0 - 1.0e-6)
+            )
+        )
+        if flowing_quality.size
+        else float("nan")
+    )
+    sustained_condenser_rejection_w = float("nan")
+    sustained_condenser_rejection_finite_fraction = 0.0
+    sustained_condenser_rejection_positive_fraction = float("nan")
+    rejection = frame["condenser_air_heat_w"].to_numpy(dtype=float)[
+        sustained_indices
+    ]
+    finite_rejection_mask = np.isfinite(rejection)
+    if rejection.size:
+        # Coverage and heat-flow direction are both measured against every
+        # expected active sample in the sustained window.  Dropping NaNs before
+        # calculating the positive fraction would let one surviving positive
+        # sample stand in for an otherwise missing heat-rejection trace.
+        sustained_condenser_rejection_finite_fraction = float(
+            np.mean(finite_rejection_mask)
+        )
+        sustained_condenser_rejection_positive_fraction = float(
+            np.mean(finite_rejection_mask & (rejection > 0.0))
+        )
+        finite_rejection = rejection[finite_rejection_mask]
+        if finite_rejection.size:
+            sustained_condenser_rejection_w = float(np.median(finite_rejection))
+
+    transient_minimum_condenser_approach_k = float(np.nanmin(all_active_approach))
+    sustained_minimum_condenser_approach_k = float(np.nanmin(sustained_approach))
+    monitor_summary = summary or {}
+
+    def finite_summary_value(key: str) -> float:
+        try:
+            value = float(monitor_summary.get(key, float("nan")))
+        except (TypeError, ValueError):
+            return float("nan")
+        return value if np.isfinite(value) else float("nan")
+
+    monitored_transient_approach_k = finite_summary_value(
+        "control_event_minimum_condenser_approach_k"
+    )
+    if np.isfinite(monitored_transient_approach_k):
+        transient_minimum_condenser_approach_k = min(
+            transient_minimum_condenser_approach_k,
+            monitored_transient_approach_k,
+        )
+    monitored_sustained_approach_k = finite_summary_value(
+        "control_event_sustained_minimum_condenser_approach_k"
+    )
+    if np.isfinite(monitored_sustained_approach_k):
+        sustained_minimum_condenser_approach_k = min(
+            sustained_minimum_condenser_approach_k,
+            monitored_sustained_approach_k,
+        )
+    monitored_window_duration_s = finite_summary_value(
+        "control_event_condenser_approach_window_duration_s"
+    )
+    monitored_sustained_probe_count = finite_summary_value(
+        "control_event_condenser_approach_sustained_probe_count"
+    )
+    base = CyclePhysicalAssessment(
+        status="",
+        level="incomplete",
+        passed=None,
+        window_start_s=window_start_s,
+        window_end_s=window_end_s,
+        window_duration_s=window_duration_s,
+        transient_minimum_condenser_approach_k=(
+            transient_minimum_condenser_approach_k
+        ),
+        sustained_minimum_condenser_approach_k=(
+            sustained_minimum_condenser_approach_k
+        ),
+        transient_minimum_superheat_k=transient_minimum_superheat_k,
+        sustained_minimum_superheat_k=sustained_minimum_superheat_k,
+        sustained_two_phase_quality_fraction=sustained_quality_fraction,
+        sustained_condenser_rejection_w=sustained_condenser_rejection_w,
+        transient_excursion_recovered=False,
+    )
+
+    saved_window_is_sufficient = bool(
+        sustained_indices.size >= _CYCLE_PHYSICAL_MIN_SAMPLES
+        and window_duration_s >= _CYCLE_PHYSICAL_MIN_DURATION_S
+    )
+    if not saved_window_is_sufficient:
+        return replace(
+            base,
+            status=(
+                "不可判定：虽有控制端点冷凝端差监测，但过热度、阀后状态和"
+                "排热方向的保存样本不足；最新连续冷媒流动窗口需至少 "
+                f"{_CYCLE_PHYSICAL_MIN_DURATION_S:.0f} s / "
+                f"{_CYCLE_PHYSICAL_MIN_SAMPLES} 点"
+            ),
+        )
+
+    all_low_superheat_events = sorted(
+        (
+            (float(event.time_s), event.code)
+            for event in events or ()
+            if event.code
+            in {"eev_low_superheat_override", "eev_low_superheat_recovered"}
+            and np.isfinite(float(event.time_s))
+            and float(event.time_s) <= window_end_s + 1.0e-9
+        ),
+        key=lambda item: item[0],
+    )
+    latest_segment_start_s = float(continuous_times[0])
+    low_superheat_events = [
+        item
+        for item in all_low_superheat_events
+        if item[0] >= latest_segment_start_s - 1.0e-9
+    ]
+    low_superheat_override_active = False
+    low_superheat_override_seen = False
+    low_superheat_recovery_seen = False
+    low_superheat_override_in_sustained_window = False
+    for event_time_s, event_code in low_superheat_events:
+        if event_code == "eev_low_superheat_override":
+            low_superheat_override_active = True
+            low_superheat_override_seen = True
+            low_superheat_override_in_sustained_window |= (
+                event_time_s >= window_start_s - 1.0e-9
+            )
+        elif low_superheat_override_active:
+            low_superheat_override_active = False
+            low_superheat_recovery_seen = True
+
+    all_low_superheat_active = False
+    all_low_superheat_seen = False
+    all_low_superheat_recovered = False
+    for _, event_code in all_low_superheat_events:
+        if event_code == "eev_low_superheat_override":
+            all_low_superheat_active = True
+            all_low_superheat_seen = True
+        elif all_low_superheat_active:
+            all_low_superheat_active = False
+            all_low_superheat_recovered = True
+    event_recovered_low_superheat_excursion = bool(
+        all_low_superheat_seen
+        and all_low_superheat_recovered
+        and not all_low_superheat_active
+    )
+    if "eev_low_superheat_override_active" in frame:
+        raw_override = frame["eev_low_superheat_override_active"].to_numpy()
+        sustained_override_active = bool(
+            any(value is True or value == 1 for value in raw_override[sustained_indices])
+        )
+    else:
+        sustained_override_active = False
+    all_condenser_approach_events = sorted(
+        (
+            (float(event.time_s), event.code)
+            for event in events or ()
+            if event.code
+            in {
+                "condenser_approach_violation",
+                "condenser_approach_recovered",
+            }
+            and np.isfinite(float(event.time_s))
+            and float(event.time_s) <= window_end_s + 1.0e-9
+        ),
+        key=lambda item: item[0],
+    )
+    condenser_approach_events = [
+        item
+        for item in all_condenser_approach_events
+        if item[0] >= latest_segment_start_s - 1.0e-9
+    ]
+    event_condenser_violation_seen = False
+    event_condenser_recovery_seen = False
+    event_condenser_violation_active = False
+    for _, event_code in condenser_approach_events:
+        if event_code == "condenser_approach_violation":
+            event_condenser_violation_seen = True
+            event_condenser_violation_active = True
+        elif event_condenser_violation_active:
+            event_condenser_recovery_seen = True
+            event_condenser_violation_active = False
+    summary_has_active_state = "condenser_approach_violation_active" in monitor_summary
+    condenser_violation_seen = bool(
+        monitor_summary.get("condenser_approach_violation_seen", False)
+    ) or event_condenser_violation_seen
+    condenser_violation_active = (
+        bool(monitor_summary["condenser_approach_violation_active"])
+        if summary_has_active_state
+        else event_condenser_violation_active
+    )
+    condenser_violation_recovered = bool(
+        monitor_summary.get("condenser_approach_violation_recovered", False)
+    ) or bool(
+        event_condenser_violation_seen
+        and event_condenser_recovery_seen
+        and not event_condenser_violation_active
+    )
+    negative_superheat_seen = bool(
+        np.isfinite(transient_minimum_superheat_k)
+        and transient_minimum_superheat_k < 0.0
+    )
+    superheat_model_boundary_hit = bool(
+        np.isfinite(transient_minimum_superheat_k)
+        and 0.0 <= transient_minimum_superheat_k <= _SUPERHEAT_MODEL_BOUNDARY_K
+    )
+    boundary_note = (
+        (
+            f"；最低有符号过热度为 {transient_minimum_superheat_k:.2f} K，"
+            "吸气点低于露点，提示湿吸气、测点配对或相态模型失配风险"
+        )
+        if negative_superheat_seen
+        else (
+            "；最低过热度触及约 0.1 K 的模型下边界（不作为精确物理预测）"
+            if superheat_model_boundary_hit
+            else ""
+        )
+    )
+
+    failures: list[str] = []
+    required_approach_k = config.refrigerant.minimum_condenser_outlet_approach_k
+    if (
+        not np.isfinite(sustained_minimum_condenser_approach_k)
+        or sustained_minimum_condenser_approach_k < required_approach_k - 0.05
+        or condenser_violation_active
+    ):
+        failures.append("冷凝出口—热沉温差")
+    if (
+        not np.isfinite(sustained_quality_fraction)
+        or sustained_quality_fraction < 0.95
+    ):
+        failures.append("阀后两相状态覆盖率")
+    if config.controller.eev_superheat.enabled and (
+        not np.isfinite(sustained_minimum_superheat_k)
+        or sustained_minimum_superheat_k
+        < config.controller.eev_superheat.low_superheat_close_k
+        or low_superheat_override_in_sustained_window
+        or low_superheat_override_active
+        or sustained_override_active
+    ):
+        failures.append("持续运行过热度")
+    if (
+        np.isfinite(sustained_minimum_subcool_k)
+        and sustained_minimum_subcool_k < 0.0
+    ):
+        failures.append("持续运行过冷度")
+    if (
+        not np.isfinite(sustained_condenser_rejection_w)
+        or sustained_condenser_rejection_w <= 0.0
+        or sustained_condenser_rejection_finite_fraction
+        < _CYCLE_PHYSICAL_MIN_EVIDENCE_COVERAGE
+        or sustained_condenser_rejection_positive_fraction
+        < _CYCLE_PHYSICAL_MIN_EVIDENCE_COVERAGE
+    ):
+        failures.append("冷凝器对外排热方向")
+
+    transient_excursion_recovered = bool(
+        not failures
+        and (
+            transient_minimum_condenser_approach_k < required_approach_k - 0.05
+            or (
+                condenser_violation_seen
+                and condenser_violation_recovered
+                and not condenser_violation_active
+            )
+            or (
+                config.controller.eev_superheat.enabled
+                and np.isfinite(transient_minimum_superheat_k)
+                and transient_minimum_superheat_k
+                < config.controller.eev_superheat.low_superheat_close_k
+            )
+            or event_recovered_low_superheat_excursion
+            or (
+                np.isfinite(transient_minimum_subcool_k)
+                and transient_minimum_subcool_k < 0.0
+                and (
+                    not np.isfinite(sustained_minimum_subcool_k)
+                    or sustained_minimum_subcool_k >= 0.0
+                )
+            )
+        )
+    )
+    if failures:
+        return replace(
+            base,
+            status=(
+                "持续运行物理门槛未通过：" + "、".join(failures) + boundary_note
+            ),
+            level="risk",
+            passed=False,
+            transient_excursion_recovered=transient_excursion_recovered,
+        )
+    if transient_excursion_recovered:
+        return replace(
+            base,
+            status=(
+                "持续运行物理门槛通过；启动瞬态曾越界并已恢复"
+                + (
+                    "（冷凝端差越界/恢复事件已记录）"
+                    if condenser_violation_seen and condenser_violation_recovered
+                    else ""
+                )
+                + (
+                    "（低过热度否决/恢复事件已记录）"
+                    if event_recovered_low_superheat_excursion
+                    else ""
+                )
+                + boundary_note
+            ),
+            level="attention",
+            passed=True,
+            transient_excursion_recovered=True,
+        )
+    return replace(
+        base,
+        status="持续运行物理门槛通过" + boundary_note,
+        level="within",
+        passed=True,
+    )
+
+
+def _binary_trace(frame, column: str) -> np.ndarray | None:
+    """Return a strict Boolean trace, rejecting missing and non-binary evidence."""
+
+    raw = frame[column].to_numpy(copy=True)
+    if np.issubdtype(raw.dtype, np.bool_):
+        return raw.astype(bool, copy=False)
+    try:
+        numeric = raw.astype(float)
+    except (TypeError, ValueError):
+        return None
+    valid = np.isfinite(numeric) & (
+        np.isclose(numeric, 0.0, rtol=0.0, atol=0.0)
+        | np.isclose(numeric, 1.0, rtol=0.0, atol=0.0)
+    )
+    if not bool(np.all(valid)):
+        return None
+    return numeric == 1.0
+
+
+def _compressor_lockout_goal_assessment(
+    result: SimulationResult,
+    config: SimulationConfig,
+) -> tuple[str, str]:
+    """Verify that the injected request exercised and respected both lockouts."""
+
+    event_codes = {event.code for event in result.events}
+    if not config.protection.enabled:
+        return (
+            "不可判定：最终保护已关闭，不能验证正常最小开停时间逻辑",
+            "incomplete",
+        )
+    safety_codes = sorted(event_codes & _SAFETY_INTERVENTION_CODES)
+    if safety_codes:
+        return (
+            "不可判定：试验期间安全保护介入，状态切换不能归因于正常开停锁定（"
+            + "、".join(safety_codes)
+            + "）",
+            "incomplete",
+        )
+    if result.summary.get("compressor_lockout_request_injected") is not True:
+        return (
+            "不可判定：结果未声明已注入压缩机开停锁定请求",
+            "incomplete",
+        )
+    if "compressor_lockout_request_schedule" not in event_codes:
+        return (
+            "不可判定：缺少压缩机锁定请求日程事件，无法确认激励来源",
+            "incomplete",
+        )
+
+    required = {
+        "time_s",
+        "compressor_request",
+        "compressor_running",
+        "compressor_request_blocked",
+        "compressor_lockout_remaining_s",
+    }
+    missing = sorted(required - set(result.time_series.columns))
+    if missing:
+        return (
+            "不可判定：缺少开停锁定证据字段 " + "、".join(missing),
+            "incomplete",
+        )
+
+    ordered = result.time_series.sort_values("time_s", kind="stable")
+    try:
+        times = ordered["time_s"].to_numpy(dtype=float)
+        remaining_s = ordered["compressor_lockout_remaining_s"].to_numpy(
+            dtype=float
+        )
+    except (TypeError, ValueError):
+        return (
+            "不可判定：开停锁定时序含非数值时间或剩余锁定时间",
+            "incomplete",
+        )
+    request = _binary_trace(ordered, "compressor_request")
+    running = _binary_trace(ordered, "compressor_running")
+    blocked = _binary_trace(ordered, "compressor_request_blocked")
+    if (
+        request is None
+        or running is None
+        or blocked is None
+        or times.size < 2
+        or not bool(np.all(np.isfinite(times)))
+        or not bool(np.all(np.diff(times) > 0.0))
+        or not bool(np.all(np.isfinite(remaining_s)))
+        or bool(np.any(remaining_s < -1.0e-9))
+    ):
+        return (
+            "不可判定：开停锁定时序含缺失、非二元或非单调证据",
+            "incomplete",
+        )
+
+    blocked_mismatch = blocked & (request != running)
+    positive_lockout = remaining_s > 1.0e-9
+    if not bool(np.any(blocked_mismatch & positive_lockout)):
+        return (
+            "试验未被有效激励：未观察到请求与实际状态不一致且剩余锁定时间为正的区间",
+            "attention",
+        )
+
+    changes = sorted(
+        (
+            event
+            for event in result.events
+            if event.code in {"normal_start", "normal_stop"}
+        ),
+        key=lambda event: float(event.time_s),
+    )
+    if any(not isfinite(float(event.time_s)) for event in changes):
+        return (
+            "不可判定：正常启停事件含非有限时间",
+            "incomplete",
+        )
+    if len(changes) < 2:
+        return (
+            "部分验证：已观察到请求被锁定且剩余锁定时间为正，但当前观察窗口内没有完整的"
+            "相邻正常启停事件；截至终点未发现提前释放，仍不能证明锁定到期后的切换行为",
+            "attention",
+        )
+
+    observed_on_interval = False
+    observed_off_interval = False
+    violations: list[str] = []
+    for previous, current in zip(changes, changes[1:]):
+        if previous.code == current.code:
+            return (
+                "不可判定：正常启停事件序列不交替，证据自相矛盾",
+                "incomplete",
+            )
+        elapsed_s = float(current.time_s) - float(previous.time_s)
+        if elapsed_s < -1.0e-9:
+            return (
+                "不可判定：正常启停事件时间倒序",
+                "incomplete",
+            )
+        if previous.code == "normal_start":
+            required_s = float(config.controller.min_on_s)
+            observed_on_interval = True
+            interval_name = "最小运行"
+        else:
+            required_s = float(config.controller.min_off_s)
+            observed_off_interval = True
+            interval_name = "最小停机"
+        if elapsed_s + 1.0e-9 < required_s:
+            violations.append(
+                f"{interval_name}实测 {elapsed_s:.3f} s < 配置 {required_s:.3f} s"
+            )
+
+    if violations:
+        return (
+            "目标未达成：正常开停违反有效最小时间；" + "；".join(violations),
+            "attention",
+        )
+    if not (observed_on_interval and observed_off_interval):
+        missing_interval = "最小运行" if not observed_on_interval else "最小停机"
+        return (
+            f"部分验证：已观察锁定且已有事件间隔未违反配置，但缺少完整的{missing_interval}"
+            "事件区间；截至终点未发现违规，不能宣称两类锁定都已完整验收",
+            "attention",
+        )
+    return (
+        "目标达成：注入请求已形成实际锁定，且所有正常开停间隔均满足有效配置"
+        f"（最小运行 {config.controller.min_on_s:.3f} s，"
+        f"最小停机 {config.controller.min_off_s:.3f} s）",
+        "within",
+    )
+
+
+def _low_flow_goal_assessment(
+    result: SimulationResult,
+    config: SimulationConfig,
+) -> tuple[str, str]:
+    """Assess protected and analysis-only low-flow runs without overstating freeze."""
+
+    step_events = sorted(
+        (
+            event
+            for event in result.events
+            if event.code == "flow_resistance_step"
+            and isfinite(float(event.time_s))
+        ),
+        key=lambda event: float(event.time_s),
+    )
+    if len(step_events) != 1:
+        return (
+            "不可判定：缺少唯一的系统阻力阶跃事件",
+            "incomplete",
+        )
+    required = {"time_s", "freeze_margin_k"}
+    if "flow_m3_s" not in result.time_series and "flow_l_min" not in result.time_series:
+        required.add("flow_m3_s 或 flow_l_min")
+    missing = sorted(
+        column
+        for column in required
+        if column not in result.time_series.columns
+        and column != "flow_m3_s 或 flow_l_min"
+    )
+    if "flow_m3_s 或 flow_l_min" in required:
+        missing.append("flow_m3_s 或 flow_l_min")
+    if missing:
+        return (
+            "不可判定：缺少低流量/冻结证据字段 " + "、".join(missing),
+            "incomplete",
+        )
+
+    ordered = result.time_series.sort_values("time_s", kind="stable")
+    try:
+        times = ordered["time_s"].to_numpy(dtype=float)
+        margins_k = ordered["freeze_margin_k"].to_numpy(dtype=float)
+        flow_ratio = _flow_ratio(ordered, config)
+    except (TypeError, ValueError, KeyError):
+        return (
+            "不可判定：低流量/冻结时序含非数值证据",
+            "incomplete",
+        )
+    if (
+        times.size < 2
+        or not bool(np.all(np.isfinite(times)))
+        or not bool(np.all(np.diff(times) > 0.0))
+        or not bool(np.all(np.isfinite(margins_k)))
+        or not bool(np.all(np.isfinite(flow_ratio)))
+    ):
+        return (
+            "不可判定：低流量/冻结时序含缺失或非单调证据",
+            "incomplete",
+        )
+
+    step_time_s = float(step_events[0].time_s)
+    before = times < step_time_s - 1.0e-9
+    after = times >= step_time_s - 1.0e-9
+    if not bool(np.any(before)) or not bool(np.any(after)):
+        return (
+            "不可判定：阻力阶跃前后没有完整观察样本",
+            "incomplete",
+        )
+    baseline_margin_k = float(margins_k[np.flatnonzero(before)[-1]])
+    post_minimum_margin_k = float(np.min(margins_k[after]))
+    baseline_flow_ratio = float(flow_ratio[np.flatnonzero(before)[-1]])
+    post_minimum_flow_ratio = float(np.min(flow_ratio[after]))
+    flow_excited = bool(
+        post_minimum_flow_ratio <= config.protection.flow_warning_ratio + 1.0e-9
+        and post_minimum_flow_ratio < baseline_flow_ratio - 1.0e-6
+    )
+    if not flow_excited:
+        return (
+            "试验未被有效激励：阻力阶跃后未形成低于预警阈值的流量下降",
+            "attention",
+        )
+
+    intervention_events = sorted(
+        (
+            event
+            for event in result.events
+            if event.code in _SAFETY_INTERVENTION_CODES
+            and isfinite(float(event.time_s))
+        ),
+        key=lambda event: float(event.time_s),
+    )
+    if not config.protection.enabled:
+        actual_safety_actions = [
+            event
+            for event in intervention_events
+            if event.code in {"safety_trip", "protection_latched"}
+            or event.severity == "trip"
+        ]
+        if actual_safety_actions:
+            return (
+                "不可判定：标记为保护禁用的分析工况仍出现安全保护事件",
+                "incomplete",
+            )
+        margin_drop_k = baseline_margin_k - post_minimum_margin_k
+        if post_minimum_margin_k <= 0.0:
+            return (
+                "分析证据已形成（仅仿真分析）：阻力阶跃后最低冻结裕量 "
+                f"{post_minimum_margin_k:.3f} K，已越过零裕量冻结边界",
+                "within",
+            )
+        if (
+            post_minimum_margin_k <= config.protection.freeze_warning_margin_k
+            or margin_drop_k >= _LOW_FLOW_MEANINGFUL_MARGIN_DROP_K - 1.0e-9
+        ):
+            return (
+                "分析证据已形成（仅仿真分析）：阻力阶跃后冻结裕量下降 "
+                f"{margin_drop_k:.3f} K，最低仍为正值 {post_minimum_margin_k:.3f} K；"
+                "这表示风险上升，不能表述为已经冻结",
+                "within",
+            )
+        return (
+            "试验未形成显著冻结风险证据：低流量已出现，但冻结裕量仍为正且下降不足 "
+            f"{_LOW_FLOW_MEANINGFUL_MARGIN_DROP_K:.1f} K",
+            "attention",
+        )
+
+    pre_step_interventions = [
+        event for event in intervention_events if float(event.time_s) < step_time_s - 1.0e-9
+    ]
+    if pre_step_interventions:
+        return (
+            "不可判定：阻力阶跃前已有安全保护介入，无法归因低流量试验",
+            "incomplete",
+        )
+    low_flow_trips = [
+        event
+        for event in intervention_events
+        if event.code == "low_flow_trip"
+        and float(event.time_s) >= step_time_s - 1.0e-9
+    ]
+    if not low_flow_trips:
+        if post_minimum_flow_ratio <= config.protection.flow_trip_ratio + 1.0e-9:
+            return (
+                "目标未达成：流量已进入跳机区，但观察窗口内未记录低流量保护动作",
+                "attention",
+            )
+        return (
+            "试验未被有效激励：阻力阶跃后未进入低流量跳机区",
+            "attention",
+        )
+
+    trip_time_s = float(low_flow_trips[0].time_s)
+    prior_competing = [
+        event
+        for event in intervention_events
+        if event.code not in {"low_flow_trip", "safety_trip", "protection_latched"}
+        and float(event.time_s) <= trip_time_s + 1.0e-9
+    ]
+    if prior_competing:
+        return (
+            "目标未达成：低流量保护前已有其他安全保护介入（"
+            + "、".join(event.code for event in prior_competing)
+            + "）",
+            "attention",
+        )
+    safety_stops = [
+        event
+        for event in intervention_events
+        if event.code == "safety_trip"
+        and float(event.time_s) >= trip_time_s - 1.0e-9
+    ]
+    if not safety_stops:
+        return (
+            "不可判定：已记录低流量跳机条件，但缺少最终安全停机事件",
+            "incomplete",
+        )
+    before_trip = after & (times <= trip_time_s + 1.0e-9)
+    if bool(np.any(margins_k[before_trip] <= 0.0)):
+        return (
+            "目标未达成：低流量安全停机前冻结裕量已经降至零或以下",
+            "attention",
+        )
+    return (
+        "目标达成：阻力阶跃后低流量保护已触发安全停机，且动作前冻结裕量始终为正",
+        "within",
+    )
 
 
 def assess_result(
@@ -148,6 +1055,19 @@ def assess_result(
 
     frame = result.time_series
     incomplete = result_is_incomplete(result)
+    cycle_physical = (
+        _nan_cycle_physical_assessment(
+            "不可判定：轨迹不完整",
+            "incomplete",
+        )
+        if incomplete
+        else assess_cycle_physical_plausibility(
+            frame,
+            config,
+            events=result.events,
+            summary=result.summary,
+        )
+    )
     event_codes = {event.code for event in result.events}
     model_state_limited = bool(
         event_codes
@@ -156,6 +1076,11 @@ def assess_result(
             "condenser_subcool_model_limit",
         }
     ) or bool(result.summary.get("model_state_limit_active", False))
+    load_step_assessment = (
+        assess_load_step_trial(result, config, event_time_s)
+        if scenario_id == ScenarioId.LOAD_STEP
+        else None
+    )
 
     if frame.empty:
         trajectory_status = "不可判定：没有有效时序数据"
@@ -180,7 +1105,10 @@ def assess_result(
             event_time_s=event_time_s,
         )
         initialization_steady = result.summary.get("initialization_steady")
-        if scenario_id != ScenarioId.STARTUP_COOLDOWN and initialization_steady is False:
+        if (
+            scenario_id not in {ScenarioId.STARTUP_COOLDOWN, ScenarioId.LOAD_STEP}
+            and initialization_steady is False
+        ):
             goal_status = "对比前提未满足：初态不是闭环稳态，轨迹包含初始化松弛"
             goal_level = "attention"
         elif scenario_id == ScenarioId.STARTUP_COOLDOWN:
@@ -194,12 +1122,66 @@ def assess_result(
                 goal_status = "目标达成：已进入温控带并连续保持 300 s"
                 goal_level = "within"
         elif scenario_id == ScenarioId.LOAD_STEP:
-            if isfinite(float(kpis["recovery_time_s"])):
-                goal_status = "目标达成：负载阶跃后已恢复温控带"
-                goal_level = "within"
-            else:
-                goal_status = "目标未达成：请求窗口内未观察到恢复"
+            assert load_step_assessment is not None
+            if not load_step_assessment.trial_valid:
+                goal_status = (
+                    "试验无效（不是性能不合格）："
+                    + "；".join(load_step_assessment.invalid_reasons)
+                )
+                goal_level = "incomplete"
+            elif load_step_assessment.response_passed is not True:
+                goal_status = (
+                    "试验有效，但阶跃后 PID、制冷能力和压缩机冷媒流量"
+                    "未同时出现规定幅度的上升"
+                )
                 goal_level = "attention"
+            elif cycle_physical.passed is not True:
+                goal_status = (
+                    "试验有效且控制响应方向正确，但持续制冷循环的排热、"
+                    "过热度或两相流证据未通过；不能宣称负载后达到新稳态"
+                )
+                goal_level = (
+                    "incomplete"
+                    if cycle_physical.level == "incomplete"
+                    else "attention"
+                )
+            elif load_step_assessment.new_steady_state_passed is True:
+                goal_status = (
+                    "目标达成：温度响应有效，且末端 60 s 热量、储能、"
+                    "执行器和冷媒循环均达到新稳态"
+                )
+                goal_level = "within"
+            elif load_step_assessment.new_steady_state_passed is None:
+                goal_status = (
+                    "试验有效且动态响应方向正确，但末端稳态观察窗口或字段不足；"
+                    "尚不能证明持续负载能力"
+                )
+                goal_level = "attention"
+            elif (
+                load_step_assessment.new_steady_state_status
+                == "short_term_buffered_containment"
+            ):
+                goal_status = (
+                    "水温短时保持在控制带内，但负载/系统仍在储热；"
+                    "仅证明热容缓冲下的短时抑制，未证明持续负载能力"
+                )
+                goal_level = "attention"
+            else:
+                goal_status = (
+                    "试验有效且控制已有响应，但温度、热量、执行器或冷媒循环"
+                    "尚未形成新的热平衡"
+                )
+                goal_level = "attention"
+        elif scenario_id == ScenarioId.COMPRESSOR_LOCKOUT:
+            goal_status, goal_level = _compressor_lockout_goal_assessment(
+                result,
+                config,
+            )
+        elif scenario_id == ScenarioId.LOW_FLOW_FREEZE:
+            goal_status, goal_level = _low_flow_goal_assessment(
+                result,
+                config,
+            )
         else:
             goal_status = "工况轨迹已生成：目标结论需结合批次对比与事件"
             goal_level = "informational"
@@ -208,44 +1190,83 @@ def assess_result(
         protection_status = "不可判定：没有保护观察轨迹"
         protection_level = "incomplete"
     else:
-        flow_ratio = _flow_ratio(frame, config)
-        minimum_flow_ratio = float(np.nanmin(flow_ratio))
-        minimum_freeze_margin_k = float(frame["freeze_margin_k"].min())
-        minimum_low_pressure_pa = float(frame["low_pressure_pa"].min())
-        maximum_high_pressure_pa = float(frame["high_pressure_pa"].max())
-        trip_event = bool(
-            event_codes
-            & {
-                "low_flow_trip",
-                "freeze_trip",
-                "low_pressure_trip",
-                "high_pressure_trip",
-                "safety_trip",
+        protection_fields_missing = sorted(
+            {
+                "freeze_margin_k",
+                "low_pressure_pa",
+                "high_pressure_pa",
             }
+            - set(frame.columns)
         )
-        threshold_risk = bool(
-            minimum_flow_ratio <= config.protection.flow_trip_ratio
-            or minimum_freeze_margin_k <= config.protection.freeze_trip_margin_k
-            or minimum_low_pressure_pa <= config.refrigerant.low_pressure_trip_pa
-            or maximum_high_pressure_pa >= config.refrigerant.high_pressure_trip_pa
-        )
-        warning_signal = bool(
-            minimum_flow_ratio <= config.protection.flow_warning_ratio
-            or minimum_freeze_margin_k <= config.protection.freeze_warning_margin_k
-            or event_codes & {"low_flow_warning", "freeze_warning"}
-        )
-        if not config.protection.enabled:
+        if "flow_m3_s" not in frame and "flow_l_min" not in frame:
+            protection_fields_missing.append("flow_m3_s 或 flow_l_min")
+        if protection_fields_missing:
+            protection_status = (
+                "不可判定：缺少保护证据字段 "
+                + "、".join(protection_fields_missing)
+            )
+            protection_level = "incomplete"
+        elif not config.protection.enabled:
             protection_status = "保护已禁用：仅仿真分析，不能用于真实机组运行"
             protection_level = "risk"
-        elif trip_event or threshold_risk:
-            protection_status = "检测到配置阈值风险或保护事件"
-            protection_level = "risk"
-        elif warning_signal:
-            protection_status = "保存轨迹存在配置预警信号"
-            protection_level = "attention"
         else:
-            protection_status = "保存轨迹未见配置保护阈值越界"
-            protection_level = "within"
+            flow_ratio = _flow_ratio(frame, config)
+            finite_flow = flow_ratio[np.isfinite(flow_ratio)]
+            if not finite_flow.size:
+                protection_status = "不可判定：流量保护证据均为缺失或非有限值"
+                protection_level = "incomplete"
+            else:
+                minimum_flow_ratio = float(np.min(finite_flow))
+                minimum_freeze_margin_k = float(frame["freeze_margin_k"].min())
+                minimum_low_pressure_pa = float(frame["low_pressure_pa"].min())
+                maximum_high_pressure_pa = float(frame["high_pressure_pa"].max())
+                finite_thresholds = all(
+                    isfinite(value)
+                    for value in (
+                        minimum_freeze_margin_k,
+                        minimum_low_pressure_pa,
+                        maximum_high_pressure_pa,
+                    )
+                )
+                trip_event = bool(
+                    event_codes
+                    & {
+                        "low_flow_trip",
+                        "freeze_trip",
+                        "low_pressure_trip",
+                        "high_pressure_trip",
+                        "safety_trip",
+                    }
+                )
+                if not finite_thresholds:
+                    protection_status = "不可判定：保护阈值证据含缺失或非有限值"
+                    protection_level = "incomplete"
+                else:
+                    threshold_risk = bool(
+                        minimum_flow_ratio <= config.protection.flow_trip_ratio
+                        or minimum_freeze_margin_k
+                        <= config.protection.freeze_trip_margin_k
+                        or minimum_low_pressure_pa
+                        <= config.refrigerant.low_pressure_trip_pa
+                        or maximum_high_pressure_pa
+                        >= config.refrigerant.high_pressure_trip_pa
+                    )
+                    warning_signal = bool(
+                        minimum_flow_ratio
+                        <= config.protection.flow_warning_ratio
+                        or minimum_freeze_margin_k
+                        <= config.protection.freeze_warning_margin_k
+                        or event_codes & {"low_flow_warning", "freeze_warning"}
+                    )
+                    if trip_event or threshold_risk:
+                        protection_status = "检测到配置阈值风险或保护事件"
+                        protection_level = "risk"
+                    elif warning_signal:
+                        protection_status = "保存轨迹存在配置预警信号"
+                        protection_level = "attention"
+                    else:
+                        protection_status = "保存轨迹未见配置保护阈值越界"
+                        protection_level = "within"
 
     diagnostic_values = (
         float(result.diagnostics.mass_drift_fraction),
@@ -310,6 +1331,9 @@ def assess_result(
         numerical_quality_status=numerical_quality_status,
         numerical_quality_level=numerical_quality_level,
         numerical_quality_passed=numerical_quality_passed,
+        physical_plausibility_status=cycle_physical.status,
+        physical_plausibility_level=cycle_physical.level,
+        physical_plausibility_passed=cycle_physical.passed,
     )
 
 
@@ -328,12 +1352,26 @@ def build_technical_report(
     spec = batch.specs[selected_label]
     config = build_effective_config(base_config, spec)
     frame = result.time_series
+    incomplete = result_is_incomplete(result)
     event_time_s = resolved_result_event_time_s(result, spec)
     assessment = assess_result(
         result,
         config,
         batch.scenario_id,
         event_time_s=event_time_s,
+    )
+    cycle_physical = (
+        _nan_cycle_physical_assessment(
+            "不可判定：轨迹不完整",
+            "incomplete",
+        )
+        if incomplete
+        else assess_cycle_physical_plausibility(
+            frame,
+            config,
+            events=result.events,
+            summary=result.summary,
+        )
     )
     scenario_name = scenario_display_name(batch.scenario_id)
     if selected_label == scenario_name:
@@ -370,12 +1408,27 @@ def build_technical_report(
             assessment=assessment,
         )
 
-    incomplete = result_is_incomplete(result)
     kpis = calculate_kpis(
         frame,
         config.tank.setpoint_k,
         event_time_s=event_time_s,
     )
+    load_step_assessment: LoadStepTrialAssessment | None = None
+    if batch.scenario_id == ScenarioId.LOAD_STEP:
+        load_step_assessment = assess_load_step_trial(
+            result,
+            config,
+            event_time_s,
+        )
+        kpis["recovery_time_s"] = (
+            load_step_assessment.recovery_time_s
+            if load_step_assessment.trial_valid
+            else float("nan")
+        )
+        if not load_step_assessment.iae_eligible:
+            kpis["iae_k_s"] = float("nan")
+        if not load_step_assessment.eev_conclusion_eligible:
+            kpis["valve_travel"] = float("nan")
     flow_ratio = _flow_ratio(frame, config)
     minimum_flow_ratio = float(np.nanmin(flow_ratio))
     minimum_freeze_margin_k = float(frame["freeze_margin_k"].min())
@@ -415,15 +1468,42 @@ def build_technical_report(
     if incomplete:
         verdict = "轨迹不完整：完整 KPI 不可判定"
         verdict_level = "incomplete"
+    elif load_step_assessment is not None and not load_step_assessment.trial_valid:
+        verdict = "负载阶跃试验无效（不是性能不合格）：响应 KPI 不予发布"
+        verdict_level = "incomplete"
     elif assessment.numerical_quality_passed is False:
         verdict = "数值质量不合格：工程判定不可用"
         verdict_level = "risk"
     elif assessment.numerical_quality_passed is None:
         verdict = "数值质量不可判定：工程结论降级"
         verdict_level = "incomplete"
+    elif assessment.physical_plausibility_passed is False:
+        verdict = "持续运行制冷循环物理门槛未通过：工程判定不可用"
+        verdict_level = "risk"
     elif trip_event or threshold_risk:
         verdict = "检测到配置阈值风险"
         verdict_level = "risk"
+    elif assessment.goal_level == "incomplete":
+        verdict = "轨迹完成，但场景目标证据不完整：目标不可判定"
+        verdict_level = "incomplete"
+    elif assessment.physical_plausibility_level == "attention":
+        if assessment.physical_plausibility_passed is True:
+            physical_reason = (
+                "持续运行物理门槛通过，但曾出现已恢复的制冷循环瞬态越界"
+            )
+        else:
+            physical_reason = "制冷循环物理一致性不可判定"
+        attention_reasons = [physical_reason]
+        if not config.protection.enabled:
+            attention_reasons.append("保护已关闭（仅仿真分析）")
+        if model_state_limited:
+            attention_reasons.append("触发冷媒模型状态限幅")
+        elif warning_signal:
+            attention_reasons.append("存在配置预警信号")
+        if assessment.goal_level == "attention":
+            attention_reasons.append("场景目标未达成")
+        verdict = "轨迹完成；" + "；".join(attention_reasons)
+        verdict_level = "attention"
     elif not config.protection.enabled:
         verdict = "轨迹完成，但保护已关闭（仅仿真分析）"
         verdict_level = "attention"
@@ -465,6 +1545,7 @@ def build_technical_report(
         f"场景目标达成度：{assessment.goal_status}。",
         f"保护观察：{assessment.protection_status}。",
         f"数值质量：{assessment.numerical_quality_status}。",
+        f"物理一致性：{assessment.physical_plausibility_status}。",
         (
             f"{prefix}覆盖 0–{displayed_end_time:.2f} {units.time}，请求时长 "
             f"{displayed_request_time:.2f} {units.time}，保存 {len(frame)} 个状态样本。"
@@ -480,6 +1561,26 @@ def build_technical_report(
             f"{maximum_pressure:.3f} {units.pressure}。{protection_note}"
         ),
     )
+    if load_step_assessment is not None:
+        if load_step_assessment.trial_valid:
+            response_text = (
+                "通过"
+                if load_step_assessment.response_passed is True
+                else "未通过"
+            )
+            technical_summary += (
+                "负载阶跃有效性门槛通过：阶跃前 30 s 闭环基线稳定，"
+                "阶跃时压缩机在线且未被锁定，投影前守恒误差通过；"
+                f"阶跃响应判定{response_text}，恢复状态为 "
+                f"{_load_step_recovery_label(load_step_assessment.recovery_status)}；"
+                f"新稳态状态为 {load_step_assessment.new_steady_state_status}。",
+            )
+        else:
+            technical_summary += (
+                "本次负载阶跃属于试验无效（不是性能不合格）："
+                + "；".join(load_step_assessment.invalid_reasons)
+                + "。IAE、恢复时间和 EEV 开度/选型结论均不发布。",
+            )
     if model_state_limited:
         technical_summary += (
             "冷媒过热/过冷状态曾超出当前缩减模型或物性有效域并被守恒重映射；"
@@ -501,20 +1602,42 @@ def build_technical_report(
     }
     cycle_point_available = cycle_point_columns.issubset(frame.columns)
 
+    if load_step_assessment is not None and not load_step_assessment.trial_valid:
+        temperature_evidence = (
+            f"轨迹观察到的峰值温差为 {peak_error:.2f} "
+            f"{units.temperature_delta_label}；由于负载阶跃试验无效，IAE 与恢复时间已屏蔽。"
+        )
+    if (
+        load_step_assessment is not None
+        and load_step_assessment.trial_valid
+        and load_step_assessment.new_steady_state_passed is not True
+    ):
+        limitations.insert(
+            0,
+            "本次负载阶跃尚未通过末端新热平衡门槛；水温短时带内、峰值回落或 IAE 较小均不能单独证明持续制冷能力，也不能发布稳态 EEV 选型结论。",
+        )
+        temperature_implication = (
+            "这是初始化/试验条件诊断，不是机组负载响应性能不合格；"
+            "不得据此评价 PID、恢复时间或 EEV 选型。"
+        )
+    else:
+        temperature_evidence = (
+            f"水箱从 {start_temperature:.2f} 变化到 {end_temperature:.2f} "
+            f"{units.temperature}；峰值温差为 {peak_error:.2f} "
+            f"{units.temperature_delta_label}，IAE 为 {iae:.2f} {units.iae_label}。"
+        )
+        temperature_implication = (
+            "完整且有效的轨迹可用于比较控制参数和缓冲容积趋势。"
+            if not incomplete
+            else "轨迹提前终止，峰值、恢复时间和 IAE 不能作为完整工况 KPI。"
+        )
+
     findings: list[ReportFinding] = [
         ReportFinding(
             verdict_level,
             "温控响应与误差",
-            (
-                f"水箱从 {start_temperature:.2f} 变化到 {end_temperature:.2f} "
-                f"{units.temperature}；峰值温差为 {peak_error:.2f} "
-                f"{units.temperature_delta_label}，IAE 为 {iae:.2f} {units.iae_label}。"
-            ),
-            (
-                "完整轨迹可用于比较控制参数和缓冲容积趋势。"
-                if not incomplete
-                else "轨迹提前终止，峰值、恢复时间和 IAE 不能作为完整工况 KPI。"
-            ),
+            temperature_evidence,
+            temperature_implication,
         ),
         ReportFinding(
             "risk" if threshold_risk or trip_event else ("attention" if warning_signal else "within"),
@@ -538,7 +1661,14 @@ def build_technical_report(
             (
                 f"求解器 {result.diagnostics.method}；质量漂移 "
                 f"{100.0 * result.diagnostics.mass_drift_fraction:.4f}%，能量残差 "
-                f"{100.0 * result.diagnostics.energy_residual_fraction:.3f}%，"
+                f"{100.0 * result.diagnostics.energy_residual_fraction:.3f}%；"
+                f"投影前最大质量/能量误差 "
+                f"{100.0 * result.diagnostics.maximum_pre_projection_mass_error_fraction:.4f}%/"
+                f"{100.0 * result.diagnostics.maximum_pre_projection_energy_error_fraction:.4f}%，"
+                f"最大投影修正范数 "
+                f"{result.diagnostics.maximum_projection_correction_norm:.6g}；"
+                f"初态缩放导数范数 "
+                f"{float(result.summary.get('initialization_derivative_scaled_inf_norm', float('nan'))):.3e} s⁻¹。"
                 f"诊断消息：{result.diagnostics.message}。"
             ),
             (
@@ -548,6 +1678,119 @@ def build_technical_report(
             ),
         ),
     ]
+    if load_step_assessment is not None:
+        trial = load_step_assessment
+        baseline_evidence = (
+            f"基线时长 {trial.baseline_duration_s:.1f} s、带内占比 "
+            f"{trial.baseline_band_fraction:.1%}、温度斜率 "
+            f"{trial.baseline_temperature_slope_k_s:.6f} K/s、温度跨度 "
+            f"{trial.baseline_temperature_span_k:.4f} K、压缩机在线占比 "
+            f"{trial.baseline_compressor_on_fraction:.1%}。阶跃时运行/请求/锁定="
+            f"{trial.event_compressor_running}/{trial.event_compressor_requested}/"
+            f"{trial.event_compressor_request_blocked}，压缩机冷媒流量 "
+            f"{trial.event_compressor_mass_flow_kg_s:.6f} kg/s。"
+        )
+        if trial.trial_valid:
+            response_evidence = (
+                f"阶跃后 60 s 内 PID 增量 {trial.pid_output_rise:.4f}，"
+                f"蒸发器能力增量 {trial.evaporator_capacity_rise_w:.1f} W "
+                f"({trial.evaporator_capacity_rise_fraction:.1%})，"
+                f"压缩机冷媒质量流量增量 "
+                f"{trial.compressor_mass_flow_rise_kg_s:.6f} kg/s "
+                f"({trial.compressor_mass_flow_rise_fraction:.1%})；"
+                f"恢复状态：{_load_step_recovery_label(trial.recovery_status)}。"
+            )
+            trial_level = "within" if trial.response_passed else "attention"
+            if trial.response_passed:
+                if trial.new_steady_state_passed is True:
+                    trial_implication = (
+                        "试验条件、动态响应和末端新稳态门槛均通过；IAE、温度回带"
+                        "和稳态 EEV 趋势可以在本模型范围内联合评价。"
+                    )
+                elif (
+                    trial.recovery_status
+                    == "contained_within_control_band_after_peak"
+                ):
+                    trial_implication = (
+                        "试验条件有效；可以评价 IAE，水温未越出控制带，因此传统恢复时间不适用；"
+                        "但在新热平衡门槛通过前，不发布持续负载能力或稳态 EEV 选型结论。"
+                    )
+                elif trial.recovery_status == "recovered_with_continuous_dwell":
+                    trial_implication = (
+                        "试验条件有效；可以评价 IAE 和峰后持续回带时间；"
+                        "温度回带不等于热平衡，稳态 EEV 结论仍需通过末端门槛。"
+                    )
+                else:
+                    trial_implication = (
+                        "试验条件有效且动态响应判定通过；可以评价 IAE，但当前轨迹尚未证实完整恢复目标；"
+                        "不发布持续负载能力或稳态 EEV 选型结论。"
+                    )
+            else:
+                trial_implication = (
+                    "试验条件有效，但动态制冷响应未达到规定幅度；这是性能/控制结果，"
+                    "不是试验无效。IAE 可保留，EEV 开度/行程结论已屏蔽。"
+                )
+        else:
+            response_evidence = "无效原因：" + "；".join(trial.invalid_reasons) + "。"
+            trial_level = "incomplete"
+            trial_implication = (
+                "试验无效（不是性能不合格）；先修复基线、压缩机在线条件或投影前守恒误差，"
+                "再评价恢复时间、IAE 和 EEV 开度。"
+            )
+        findings.insert(
+            0,
+            ReportFinding(
+                trial_level,
+                "负载阶跃试验有效性与动态响应",
+                baseline_evidence + response_evidence,
+                trial_implication,
+            ),
+        )
+        if trial.new_steady_state_passed is None:
+            steady_level = "incomplete"
+            steady_evidence = (
+                f"末端窗口状态：{trial.new_steady_state_status}；可用窗口 "
+                f"{trial.terminal_window_duration_s:.1f} s，尚不足以完成 60 s 新稳态判定。"
+            )
+            steady_implication = (
+                "这是观察不足，不是性能失败；延长阶跃后时长并保留完整热量和执行器字段后再判定。"
+            )
+        else:
+            steady_level = (
+                "within" if trial.new_steady_state_passed else "attention"
+            )
+            steady_evidence = (
+                f"末端 {trial.terminal_window_duration_s:.1f} s：水箱/负载温度斜率 "
+                f"{trial.terminal_tank_temperature_slope_k_s * 60.0:.4f}/"
+                f"{trial.terminal_load_temperature_slope_k_s * 60.0:.4f} K/min；"
+                f"蒸发器能力/热输入比 {trial.terminal_evaporator_capacity_ratio:.1%}；"
+                f"负载储热 {trial.terminal_load_storage_fraction:.1%}，"
+                f"冷侧总储热 {trial.terminal_cold_side_storage_fraction:.1%}；"
+                f"PID/转速/EEV 斜率 "
+                f"{trial.terminal_pid_slope_per_s:.3e}/"
+                f"{trial.terminal_compressor_speed_slope_per_s:.3e}/"
+                f"{trial.terminal_eev_slope_per_s:.3e} s⁻¹；"
+                f"冷媒库存流量不平衡中位/P95 "
+                f"{trial.terminal_refrigerant_mass_imbalance_median_fraction:.1%}/"
+                f"{trial.terminal_refrigerant_mass_imbalance_p95_fraction:.1%}。"
+            )
+            steady_implication = (
+                "末端热平衡和控制收敛均通过，可在本模型范围内称为达到新稳态。"
+                if trial.new_steady_state_passed
+                else (
+                    "水温带内或已回带只代表短时温控表现；负载实体、储热、执行器或冷媒循环"
+                    "仍未收敛，不能证明额定持续制冷能力。"
+                )
+            )
+        findings.insert(
+            1,
+            ReportFinding(
+                steady_level,
+                "热量去向与负载后新稳态",
+                steady_evidence,
+                steady_implication,
+            ),
+        )
     if cycle_point_available:
         active = frame["compressor_path_active"].to_numpy(dtype=bool)
         suction_k = frame["compressor_suction_temperature_k"].to_numpy(dtype=float)
@@ -557,6 +1800,41 @@ def build_technical_report(
         condenser_outlet_k = frame["condenser_outlet_temperature_k"].to_numpy(
             dtype=float
         )
+        signed_superheat_k = (
+            frame["superheat_k"].to_numpy(dtype=float)[active]
+            if "superheat_k" in frame
+            else np.asarray([], dtype=float)
+        )
+        signed_subcool_k = (
+            frame["subcool_k"].to_numpy(dtype=float)[active]
+            if "subcool_k" in frame
+            else np.asarray([], dtype=float)
+        )
+        finite_signed_superheat_k = signed_superheat_k[
+            np.isfinite(signed_superheat_k)
+        ]
+        finite_signed_subcool_k = signed_subcool_k[
+            np.isfinite(signed_subcool_k)
+        ]
+        minimum_signed_superheat_k = (
+            float(np.min(finite_signed_superheat_k))
+            if finite_signed_superheat_k.size
+            else float("nan")
+        )
+        minimum_signed_subcool_k = (
+            float(np.min(finite_signed_subcool_k))
+            if finite_signed_subcool_k.size
+            else float("nan")
+        )
+        negative_superheat_risk = bool(
+            np.isfinite(minimum_signed_superheat_k)
+            and minimum_signed_superheat_k < 0.0
+        )
+        negative_subcool_risk = bool(
+            np.isfinite(minimum_signed_subcool_k)
+            and minimum_signed_subcool_k < 0.0
+        )
+        signed_phase_margin_risk = negative_superheat_risk or negative_subcool_risk
         valve_drop_k = (
             frame["eev_inlet_temperature_k"].to_numpy(dtype=float)
             - frame["eev_outlet_temperature_k"].to_numpy(dtype=float)
@@ -589,20 +1867,113 @@ def build_technical_report(
         maximum_isenthalpic_error = float(
             units.enthalpy_from_j_kg(np.nanmax(isenthalpic_error_j_kg))
         )
+        transient_approach = (
+            f"{cycle_physical.transient_minimum_condenser_approach_k:.2f} K"
+            if np.isfinite(
+                cycle_physical.transient_minimum_condenser_approach_k
+            )
+            else "不可判定"
+        )
+        sustained_approach = (
+            f"{cycle_physical.sustained_minimum_condenser_approach_k:.2f} K"
+            if np.isfinite(
+                cycle_physical.sustained_minimum_condenser_approach_k
+            )
+            else "不可判定"
+        )
+        if (
+            np.isfinite(cycle_physical.transient_minimum_superheat_k)
+            and cycle_physical.transient_minimum_superheat_k < 0.0
+        ):
+            transient_superheat = (
+                f"{cycle_physical.transient_minimum_superheat_k:.2f} K"
+                "（负过热：吸气点低于露点）"
+            )
+        elif (
+            np.isfinite(cycle_physical.transient_minimum_superheat_k)
+            and cycle_physical.transient_minimum_superheat_k
+            <= _SUPERHEAT_MODEL_BOUNDARY_K
+        ):
+            transient_superheat = (
+                "触及约 0.1 K 的模型下边界"
+                f"（保存值 {cycle_physical.transient_minimum_superheat_k:.3f} K，"
+                "不作为精确物理预测）"
+            )
+        elif np.isfinite(cycle_physical.transient_minimum_superheat_k):
+            transient_superheat = (
+                f"{cycle_physical.transient_minimum_superheat_k:.2f} K"
+            )
+        else:
+            transient_superheat = "不可判定（时序缺少有效 superheat_k 样本）"
+        sustained_superheat = (
+            f"{cycle_physical.sustained_minimum_superheat_k:.2f} K"
+            if np.isfinite(cycle_physical.sustained_minimum_superheat_k)
+            else "不可判定"
+        )
+        minimum_subcool = (
+            f"{minimum_signed_subcool_k:.2f} K"
+            + (
+                "（负过冷：冷凝器出口未形成过冷液体）"
+                if negative_subcool_risk
+                else ""
+            )
+            if np.isfinite(minimum_signed_subcool_k)
+            else "不可判定"
+        )
+        quality_evidence = (
+            f"{cycle_physical.sustained_two_phase_quality_fraction:.1%}"
+            if np.isfinite(
+                cycle_physical.sustained_two_phase_quality_fraction
+            )
+            else "不可判定"
+        )
+        window_evidence = (
+            f"{cycle_physical.window_start_s:.2f}–"
+            f"{cycle_physical.window_end_s:.2f} s"
+            if np.isfinite(cycle_physical.window_start_s)
+            else "不可判定"
+        )
         findings.append(
             ReportFinding(
-                "within",
+                "risk" if signed_phase_margin_risk else cycle_physical.level,
                 "制冷循环点位状态",
                 (
                     f"有冷媒流量时吸气温度范围 {suction_range}，排气最高温度 "
                     f"{discharge_peak}；冷凝器出口温度范围 {condenser_outlet_range}；"
                     f"EEV 阀前后最大温降 {maximum_valve_drop:.2f} "
                     f"{units.temperature_delta_label}。节流前后最大比焓差 "
-                    f"{maximum_isenthalpic_error:.6g} {units.enthalpy_axis_label}。"
+                    f"{maximum_isenthalpic_error:.6g} {units.enthalpy_axis_label}；"
+                    f"全过程冷凝出口相对环境最低温差 {transient_approach}，"
+                    f"全过程最低过热度 {transient_superheat}，"
+                    f"有冷媒流量时最低过冷度 {minimum_subcool}。持续运行评估窗口 "
+                    f"{window_evidence}：冷凝出口最低温差 {sustained_approach}，"
+                    f"最低过热度 {sustained_superheat}，阀后两相干度有效样本占比 "
+                    f"{quality_evidence}。物理判定：{cycle_physical.status}。"
                 ),
                 (
-                    "这些点位用于核对循环方向、节流等焓关系和控制瞬态；"
-                    "它们是零维集总状态重建，不是现场传感器、管壁温度或厂家性能曲线。"
+                    (
+                        "负过热表示吸气点低于露点，负过冷表示冷凝器出口高于泡点；"
+                        "应按湿吸气/阀前未保证液相或点位模型失配处理，不能截成 0 K。"
+                    )
+                    if signed_phase_margin_risk
+                    else (
+                        "持续运行窗口仍违反热沉温差、阀后两相、过热度或排热方向门槛；"
+                        "在重新标定充注量/冷凝器/EEV 前，不把该循环解释为工程可实现状态。"
+                    )
+                    if cycle_physical.passed is False
+                    else (
+                        "循环物理字段或连续运行窗口不足，不能用启动极值替代稳定循环判定。"
+                        if cycle_physical.passed is None
+                        else (
+                            "启动瞬态曾触及物理门槛，但连续运行窗口已经恢复；"
+                            "将瞬态保留为控制与保护证据，不再误判为持续循环矛盾。"
+                            if cycle_physical.transient_excursion_recovered
+                            else (
+                                "持续运行点位满足当前环境温差、阀后闪蒸和过热度门槛；"
+                                "它们仍是零维集总状态重建，不是现场传感器或厂家性能曲线。"
+                            )
+                        )
+                    )
                 ),
             )
         )
@@ -629,6 +2000,14 @@ def build_technical_report(
                 continue
             compared_config = build_effective_config(base_config, compared_spec)
             compared_event = resolved_result_event_time_s(compared_result, compared_spec)
+            if batch.scenario_id == ScenarioId.LOAD_STEP:
+                compared_assessment = assess_load_step_trial(
+                    compared_result,
+                    compared_config,
+                    compared_event,
+                )
+                if not compared_assessment.trial_valid:
+                    continue
             compared_kpis = calculate_kpis(
                 compared_result.time_series,
                 compared_config.tank.setpoint_k,
@@ -666,7 +2045,19 @@ def build_technical_report(
         },
         {
             "指标": "IAE",
-            "定义与口径": "事件窗口内绝对温差对保存时间样本的梯形积分。",
+            "定义与口径": "有效试验的事件窗口内，绝对温差对保存时间样本的梯形积分；无效负载阶跃不发布。",
+        },
+        {
+            "指标": "负载阶跃有效性",
+            "定义与口径": "要求阶跃前连续 30 s 稳定闭环基线、阶跃时压缩机已请求且在线未锁定、数值质量通过且无冷媒模型限幅。",
+        },
+        {
+            "指标": "恢复时间",
+            "定义与口径": "这是水箱温度回带时间：有效负载阶跃必须先发生温控带外可识别偏移、随后出现峰值，并在峰后连续回到控制带 60 s；全程未越带时不定义。它不等于系统达到热平衡。",
+        },
+        {
+            "指标": "负载后新稳态",
+            "定义与口径": "末端连续 60 s 同时检查水箱/负载实体温度斜率与跨度、蒸发器能力/热输入、各储热功率、PID/转速/EEV 收敛、压力斜率和冷媒库存流量差；任一未通过都不能证明持续负载能力。",
         },
         {
             "指标": "冻结裕量",
@@ -698,6 +2089,11 @@ def build_technical_report(
     ]
     if incomplete:
         limitations.insert(0, "本工况轨迹不完整，所有完整 KPI 与批次排名均不可用于最终比较。")
+    if load_step_assessment is not None and not load_step_assessment.trial_valid:
+        limitations.insert(
+            0,
+            "本次负载阶跃未通过试验有效性门槛；IAE、恢复时间与 EEV 开度/选型结论均已屏蔽，这不代表机组性能不合格。",
+        )
     if not config.protection.enabled:
         limitations.insert(0, "本工况明确关闭保护，仅用于仿真分析，不能据此建议绕过真实保护。")
     if model_state_limited:
@@ -714,6 +2110,19 @@ def build_technical_report(
     recommendations: list[str] = []
     if incomplete:
         recommendations.append("先查看求解器消息、物性有效范围和失败时刻，再重新运行工况。")
+    if load_step_assessment is not None and not load_step_assessment.trial_valid:
+        if not load_step_assessment.baseline_passed:
+            recommendations.append(
+                "先让闭环在设定带内稳定运行至少 30 s，并确认温度斜率、跨度和压缩机在线占比通过，再施加负载阶跃。"
+            )
+        if not load_step_assessment.event_compressor_online_passed:
+            recommendations.append(
+                "确保阶跃时压缩机已运行、制冷请求有效、最小停机锁定已解除且压缩机冷媒流量大于零。"
+            )
+        if not load_step_assessment.numerical_quality_passed:
+            recommendations.append(
+                "先把投影前质量/能量误差和投影修正量降到验收限值内，再评价恢复时间、IAE 与 EEV 开度。"
+            )
     if model_state_limited:
         recommendations.append(
             "为当前冷媒建立独立预设并重新标定充注量、EEV/压缩机参数、压力阈值与换热器 UA。"
@@ -729,7 +2138,32 @@ def build_technical_report(
         or maximum_high_pressure_pa >= config.refrigerant.high_pressure_trip_pa
     ):
         recommendations.append("核对充注量、换热器 UA、环境边界和厂家压力限值，不要简单抬高保护阈值。")
-    if not isfinite(kpis["recovery_time_s"]):
+    if load_step_assessment is not None and load_step_assessment.trial_valid:
+        if load_step_assessment.new_steady_state_passed is False:
+            recommendations.append(
+                "延长阶跃后观察时间，直到负载实体温度、蒸发器能力/热输入、各储热功率、PID、压缩机转速、EEV 和冷媒库存流量差同时收敛；若执行器接近上限且热差仍大，应重新标定压缩机能力、换热器 UA 和冷媒充注量。"
+            )
+        elif load_step_assessment.new_steady_state_passed is None:
+            recommendations.append(
+                "当前末端 60 s 新稳态证据不足；延长仿真并用当前版本重新生成完整热量去向字段。"
+            )
+        if (
+            load_step_assessment.recovery_status
+            == "contained_within_control_band_after_peak"
+        ):
+            recommendations.append(
+                "本次有效阶跃已形成可辨识带内峰值并回落，且全过程未越出控制带；"
+                "保留该工况作为控制基线，不发布传统越带恢复时间。"
+            )
+        elif load_step_assessment.recovery_status == "no_identifiable_excursion":
+            recommendations.append(
+                "本次有效阶跃中水温始终处于控制带内，因此恢复时间不适用；如需辨识峰值动态，应在不越过安全边界的前提下调整阶跃幅度或观察窗口。"
+            )
+        elif not isfinite(kpis["recovery_time_s"]):
+            recommendations.append(
+                "当前窗口内尚未完成峰后连续回带 60 s；延长合理仿真时长，并比较水箱、PID 和负载敏感性。"
+            )
+    elif load_step_assessment is None and not isfinite(kpis["recovery_time_s"]):
         recommendations.append("当前窗口内未观察到恢复；延长合理仿真时长，并比较水箱、PID 和负载敏感性。")
     if not recommendations:
         recommendations.append("保持当前配置作为趋势基线，并用水箱、PID、负载阶跃和低流量场景做交叉敏感性检查。")
@@ -750,14 +2184,54 @@ def build_technical_report(
             ("部分轨迹最低流量比", f"{minimum_flow_ratio:.1%}"),
             ("恢复时间", "不可判定"),
         )
+    elif load_step_assessment is not None and not load_step_assessment.trial_valid:
+        metrics = (
+            ("仿真内判定", verdict),
+            ("轨迹观察峰值温差", _format_number(peak_error, units.temperature_delta_label)),
+            ("IAE", "不发布（试验无效）"),
+            ("恢复时间", "不发布（试验无效）"),
+            ("EEV 开度结论", "不发布（试验无效）"),
+            ("最高高压", _format_number(maximum_pressure, units.pressure, 3)),
+        )
     else:
         metrics = (
             ("仿真内判定", verdict),
             ("峰值温差", _format_number(peak_error, units.temperature_delta_label)),
+            ("IAE", _format_number(iae, units.iae_label)),
+            *(
+                (
+                    (
+                        "负载后新热平衡",
+                        (
+                            "通过"
+                            if load_step_assessment.new_steady_state_passed is True
+                            else (
+                                "未通过（"
+                                + load_step_assessment.new_steady_state_status
+                                + "）"
+                                if load_step_assessment.new_steady_state_passed is False
+                                else "观察不足"
+                            )
+                        ),
+                    ),
+                )
+                if load_step_assessment is not None
+                else ()
+            ),
             ("最低冻结裕量", _format_number(freeze_margin, units.temperature_delta_label)),
             ("最高高压", _format_number(maximum_pressure, units.pressure, 3)),
             ("最低流量比", f"{minimum_flow_ratio:.1%}"),
-            ("恢复时间", _format_number(recovery_time, units.time)),
+            (
+                "恢复时间",
+                "不适用（水温未越出控制带）"
+                if load_step_assessment is not None
+                and load_step_assessment.recovery_status
+                in {
+                    "no_identifiable_excursion",
+                    "contained_within_control_band_after_peak",
+                }
+                else _format_number(recovery_time, units.time),
+            ),
         )
     return TechnicalInterpretationReport(
         title=title,

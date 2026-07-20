@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from math import exp, isfinite
 from time import perf_counter
 from typing import Callable
 
 import numpy as np
 import pandas as pd
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from .components import CompressorModel, PumpModel, ThermoState, ValveModel
 from .config import ScenarioId, SimulationConfig, StrictModel
@@ -17,11 +17,14 @@ from .controls import (
     ActuatorTargets,
     CompressorRuntimeState,
     CompressorStateMachine,
+    EEVSuperheatController,
+    EEVSuperheatState,
     PIDController,
     PIDState,
     ProtectionMonitor,
     ProtectionState,
     advance_control_sample,
+    map_temperature_demand,
 )
 from .moving_boundary import (
     InventoryFlows,
@@ -33,15 +36,36 @@ from .properties import CoolPropRefrigerantBackend, CoolantPropertyBackend, Prop
 
 try:  # SciPy supplies the supported integrators and nonlinear projection routine.
     from scipy.integrate import solve_ivp
-    from scipy.optimize import least_squares
+    from scipy.optimize import least_squares, minimize
 except ImportError:  # pragma: no cover - exercised only during incomplete installations
     solve_ivp = None
     least_squares = None
+    minimize = None
 
 
 _MINIMUM_LOW_PRESSURE_PA = 50_000.0
 _MINIMUM_PRESSURE_RATIO = 1.001
 _MINIMUM_HIGH_PRESSURE_HEADROOM_PA = 500_000.0
+
+
+def _signed_cycle_temperature_differences_k(
+    *,
+    suction_temperature_k: float,
+    evaporating_dew_temperature_k: float,
+    condenser_outlet_temperature_k: float,
+    condensing_bubble_temperature_k: float,
+) -> tuple[float, float]:
+    """Return signed point-based superheat and subcooling in kelvin.
+
+    Superheat is referenced to the evaporating dew point and subcooling to
+    the condensing bubble point.  Deliberately do not clamp either result:
+    a negative value is phase-state evidence, not zero temperature margin.
+    """
+
+    return (
+        float(suction_temperature_k - evaporating_dew_temperature_k),
+        float(condensing_bubble_temperature_k - condenser_outlet_temperature_k),
+    )
 
 
 def _runtime_high_pressure_ceiling_pa(
@@ -63,9 +87,19 @@ def _runtime_high_pressure_ceiling_pa(
         else maximum
     )
     if maximum_saturation_pressure_pa is not None:
+        # Leave a small absolute/relative margin because projection scales
+        # pressures to MPa and back; a one-ULP gap can disappear on that
+        # round-trip and land exactly on the open property-domain boundary.
+        saturation_margin_pa = max(
+            1.0,
+            1.0e-9 * abs(maximum_saturation_pressure_pa),
+        )
+        saturation_ceiling_pa = float(
+            maximum_saturation_pressure_pa - saturation_margin_pa
+        )
         if (
             not isfinite(maximum_saturation_pressure_pa)
-            or maximum_saturation_pressure_pa <= trip_pa
+            or saturation_ceiling_pa <= trip_pa
         ):
             raise ValueError(
                 f"configured high-pressure trip {trip_pa:g} Pa is outside "
@@ -73,7 +107,9 @@ def _runtime_high_pressure_ceiling_pa(
                 "saturation-pressure ceiling "
                 f"{maximum_saturation_pressure_pa:g} Pa"
             )
-        ceiling_pa = min(ceiling_pa, maximum_saturation_pressure_pa)
+        # ``state_pq`` rejects equality at the saturation-domain ceiling.
+        # Keep runtime states one representable float below that open bound.
+        ceiling_pa = min(ceiling_pa, saturation_ceiling_pa)
     if not isfinite(ceiling_pa) or ceiling_pa <= trip_pa:
         raise ValueError("high-pressure trip leaves no finite numerical headroom")
     return ceiling_pa
@@ -93,7 +129,28 @@ class ScenarioSpec(StrictModel):
     low_flow_ratio: float = Field(default=0.40, gt=0.0, le=1.0)
     protection_enabled: bool | None = None
     setpoint_k: float | None = Field(default=None, gt=150.0, lt=450.0)
+    refrigerant_charge_override_kg: float | None = Field(default=None, gt=0.0)
+    independent_low_temperature_preset_id: str | None = Field(
+        default=None,
+        min_length=1,
+    )
     label: str = ""
+
+    @model_validator(mode="after")
+    def disclosed_charge_override(self) -> "ScenarioSpec":
+        has_override = self.refrigerant_charge_override_kg is not None
+        has_preset = self.independent_low_temperature_preset_id is not None
+        if has_override != has_preset:
+            raise ValueError(
+                "a refrigerant charge override must be paired with an explicit "
+                "independent low-temperature preset id"
+            )
+        if has_preset and self.id != ScenarioId.LOW_FLOW_FREEZE:
+            raise ValueError(
+                "independent low-temperature charge presets are only valid for "
+                "the low_flow_freeze scenario"
+            )
+        return self
 
 
 def event_window_samples(
@@ -125,14 +182,21 @@ def event_window_recovery_time_s(
     event_time_s: float | None,
     band_k: float,
 ) -> float:
-    """Return recovery from the same resolved/interpolated event window as KPIs."""
+    """Return recovery only after an actual excursion outside the control band."""
 
     if event_time_s is None or not metric_times.size or not metric_error.size:
         return float("nan")
-    peak_index = int(np.argmax(np.abs(metric_error)))
+    absolute_error = np.abs(metric_error)
+    excursion = np.flatnonzero(absolute_error > band_k)
+    if not excursion.size:
+        return float("nan")
+    first_excursion = int(excursion[0])
+    peak_index = first_excursion + int(
+        np.argmax(absolute_error[first_excursion:])
+    )
     recovered = np.flatnonzero(
         (np.arange(metric_times.size) >= peak_index)
-        & (np.abs(metric_error) <= band_k)
+        & (absolute_error <= band_k)
     )
     if not recovered.size:
         return float("nan")
@@ -176,6 +240,8 @@ def build_effective_config(
         effective.protection.enabled = scenario.protection_enabled
     if scenario.setpoint_k is not None:
         effective.tank.setpoint_k = scenario.setpoint_k
+    if scenario.refrigerant_charge_override_kg is not None:
+        effective.refrigerant.charge_kg = scenario.refrigerant_charge_override_kg
     return effective
 
 
@@ -261,6 +327,21 @@ class _RuntimeCommand:
     alarms: tuple[str, ...]
     compressor_request_blocked: bool = False
     compressor_lockout_remaining_s: float = 0.0
+    eev_superheat_pid_output: float = float("nan")
+    eev_superheat_error_k: float = float("nan")
+    eev_superheat_integral_term: float = float("nan")
+    eev_superheat_integral_held: bool = False
+    eev_low_superheat_override_active: bool = False
+    eev_control_mode: str = "legacy_temperature_map"
+
+
+@dataclass(frozen=True)
+class _SteadyInitialization:
+    state: _ContinuousState
+    pid_output: float
+    scaled_derivative_inf_norm: float
+    mass_error_fraction: float
+    function_evaluations: int
 
 
 @dataclass(frozen=True)
@@ -269,6 +350,8 @@ class _Physics:
     compressor_power_w: float
     compressor_refrigerant_power_w: float
     load_power_w: float
+    load_to_coolant_heat_w: float
+    coolant_to_evaporator_heat_w: float
     evaporator_heat_w: float
     condenser_refrigerant_heat_w: float
     condenser_air_heat_w: float
@@ -307,6 +390,187 @@ class _IntegrationFailure(RuntimeError):
         self.fallback_used = len(attempted_methods) > 1
 
 
+@dataclass(frozen=True)
+class _IntegrationOutcome:
+    values: np.ndarray
+    attempted_methods: tuple[str, ...]
+    fallback_used: bool
+    function_evaluations: int
+    boundary_energy_j: float
+    refrigerant_energy_j: float
+    saved_points: tuple[tuple[float, np.ndarray, float, float], ...]
+    reached_time_s: float
+    safety_event_code: str | None = None
+
+
+class _CondenserApproachMonitor:
+    """Observe condenser heat-sink approach outside the saved output grid.
+
+    The public DataFrame is intentionally decimated by ``output_period_s``.  A
+    physical-validity gate must therefore not use that grid as its only source
+    of truth.  This monitor is sampled at control boundaries and exact discrete
+    event endpoints, and only accepts observations with an effective compressor
+    refrigerant path.
+    """
+
+    _WINDOW_S = 60.0
+    _FLOW_EPS_KG_S = 1.0e-9
+
+    def __init__(self, ambient_temperature_k: float, minimum_approach_k: float) -> None:
+        self.ambient_temperature_k = float(ambient_temperature_k)
+        self.minimum_approach_k = float(minimum_approach_k)
+        self._probes: list[tuple[float, bool, float]] = []
+        self.violation_seen = False
+        self.recovery_seen = False
+        self.violation_active = False
+        self.first_violation_time_s = float("nan")
+        self.first_recovery_time_s = float("nan")
+
+    def observe(
+        self,
+        time_s: float,
+        *,
+        compressor_running: bool,
+        compressor_mass_flow_kg_s: float,
+        condenser_outlet_temperature_k: float,
+    ) -> EventRecord | None:
+        finite_observation = bool(
+            isfinite(time_s)
+            and isfinite(compressor_mass_flow_kg_s)
+            and isfinite(condenser_outlet_temperature_k)
+        )
+        path_active = bool(
+            finite_observation
+            and compressor_running
+            and compressor_mass_flow_kg_s > self._FLOW_EPS_KG_S
+        )
+        approach_k = (
+            float(condenser_outlet_temperature_k - self.ambient_temperature_k)
+            if path_active
+            else float("nan")
+        )
+
+        # A control endpoint is also the next control interval's start.  Merge
+        # that duplicate timestamp without allowing an off-cycle proxy to erase
+        # a valid running observation.
+        probe = (float(time_s), path_active, approach_k)
+        if self._probes and abs(self._probes[-1][0] - float(time_s)) <= 1.0e-12:
+            prior_time, prior_active, prior_approach = self._probes[-1]
+            if prior_active and path_active:
+                probe = (prior_time, True, min(prior_approach, approach_k))
+            elif prior_active:
+                probe = self._probes[-1]
+            self._probes[-1] = probe
+        else:
+            self._probes.append(probe)
+
+        if not path_active:
+            return None
+        if approach_k < self.minimum_approach_k:
+            self.violation_active = True
+            if not self.violation_seen:
+                self.violation_seen = True
+                self.first_violation_time_s = float(time_s)
+                return EventRecord(
+                    float(time_s),
+                    "condenser_approach_violation",
+                    "warning",
+                    (
+                        "压缩机冷媒路径有效时，冷凝器出口—环境端差 "
+                        f"{approach_k:.3f} K 低于配置下限 "
+                        f"{self.minimum_approach_k:.3f} K。"
+                    ),
+                )
+            return None
+        if self.violation_active:
+            self.violation_active = False
+            if not self.recovery_seen:
+                self.recovery_seen = True
+                self.first_recovery_time_s = float(time_s)
+                return EventRecord(
+                    float(time_s),
+                    "condenser_approach_recovered",
+                    "info",
+                    (
+                        "压缩机冷媒路径有效时，冷凝器出口—环境端差已恢复至 "
+                        f"{approach_k:.3f} K。"
+                    ),
+                )
+        return None
+
+    def summary(self) -> dict[str, float | bool]:
+        active_indices = [
+            index for index, (_, active, _) in enumerate(self._probes) if active
+        ]
+        minimum_k = float("nan")
+        minimum_time_s = float("nan")
+        sustained_minimum_k = float("nan")
+        sustained_minimum_time_s = float("nan")
+        window_start_s = float("nan")
+        window_end_s = float("nan")
+        window_duration_s = float("nan")
+        sustained_probe_count = 0
+        if active_indices:
+            minimum_index = min(active_indices, key=lambda index: self._probes[index][2])
+            minimum_time_s, _, minimum_k = self._probes[minimum_index]
+
+            last_index = active_indices[-1]
+            first_index = last_index
+            while first_index > 0 and self._probes[first_index - 1][1]:
+                first_index -= 1
+            window_end_s = self._probes[last_index][0]
+            window_start_s = max(self._probes[first_index][0], window_end_s - self._WINDOW_S)
+            sustained_indices = [
+                index
+                for index in range(first_index, last_index + 1)
+                if self._probes[index][1]
+                and self._probes[index][0] >= window_start_s - 1.0e-9
+            ]
+            sustained_probe_count = len(sustained_indices)
+            if sustained_indices:
+                sustained_index = min(
+                    sustained_indices, key=lambda index: self._probes[index][2]
+                )
+                sustained_minimum_time_s, _, sustained_minimum_k = self._probes[
+                    sustained_index
+                ]
+                window_duration_s = (
+                    self._probes[sustained_indices[-1]][0]
+                    - self._probes[sustained_indices[0]][0]
+                )
+
+        return {
+            "control_event_minimum_condenser_approach_k": minimum_k,
+            "control_event_minimum_condenser_approach_time_s": minimum_time_s,
+            "control_event_sustained_minimum_condenser_approach_k": (
+                sustained_minimum_k
+            ),
+            "control_event_sustained_minimum_condenser_approach_time_s": (
+                sustained_minimum_time_s
+            ),
+            "control_event_condenser_approach_window_start_s": window_start_s,
+            "control_event_condenser_approach_window_end_s": window_end_s,
+            "control_event_condenser_approach_window_duration_s": window_duration_s,
+            "control_event_condenser_approach_probe_count": float(
+                len(active_indices)
+            ),
+            "control_event_condenser_approach_sustained_probe_count": float(
+                sustained_probe_count
+            ),
+            "condenser_approach_violation_seen": self.violation_seen,
+            "condenser_approach_violation_recovered": bool(
+                self.violation_seen
+                and self.recovery_seen
+                and not self.violation_active
+            ),
+            "condenser_approach_violation_active": self.violation_active,
+            "first_condenser_approach_violation_time_s": (
+                self.first_violation_time_s
+            ),
+            "first_condenser_approach_recovery_time_s": self.first_recovery_time_s,
+        }
+
+
 class SimulationEngine:
     """Run a validated configuration and scenario into a reproducible result."""
 
@@ -315,7 +579,12 @@ class SimulationEngine:
         try:
             run_config = build_effective_config(config, scenario)
         except ValueError as exc:
-            return self._initialization_failure_result(started, exc)
+            return self._initialization_failure_result(
+                started,
+                exc,
+                config=config,
+                scenario=scenario,
+            )
         duration = run_config.solver.duration_s
         event_time = (
             scenario.event_time_s
@@ -357,6 +626,8 @@ class SimulationEngine:
                 started,
                 exc,
                 resolved_event_time_s,
+                config=config,
+                scenario=scenario,
             )
         try:
             high_pressure_ceiling_pa = _runtime_high_pressure_ceiling_pa(
@@ -368,6 +639,8 @@ class SimulationEngine:
                 started,
                 exc,
                 resolved_event_time_s,
+                config=config,
+                scenario=scenario,
             )
         moving = MovingBoundaryModel(run_config, refrigerant)
         pump = PumpModel(run_config.pump)
@@ -379,6 +652,23 @@ class SimulationEngine:
         hot_gas = ValveModel(run_config.valves.hot_gas_flow_coefficient, 0.0)
 
         initially_running = scenario.id != ScenarioId.STARTUP_COOLDOWN
+        requires_running_steady_state = bool(
+            initially_running
+            and scenario.id
+            in {
+                ScenarioId.LOAD_STEP,
+                ScenarioId.TANK_SWEEP,
+                ScenarioId.COMPRESSOR_LOCKOUT,
+                ScenarioId.PID_COMPARE,
+                ScenarioId.LOW_FLOW_FREEZE,
+            }
+        )
+        initial_pid_output = (
+            0.20
+            if requires_running_steady_state
+            else (0.35 if initially_running else 0.0)
+        )
+        steady_initialization: _SteadyInitialization | None = None
         try:
             configured_charge = run_config.refrigerant.charge_kg
             if not isfinite(configured_charge) or configured_charge <= 0.0:
@@ -393,7 +683,34 @@ class SimulationEngine:
                 scenario.load_start_fraction,
                 high_pressure_ceiling_pa,
                 coolant,
+                initial_pid_output,
             )
+            initial_coolant_state = coolant.state_tp(
+                state.tank_temperature_k,
+                run_config.coolant.reference_pressure_pa,
+            )
+            coolant_mass_kg = (
+                initial_coolant_state.density_kg_m3
+                * run_config.tank.volume_m3
+            )
+            if requires_running_steady_state:
+                steady_initialization = self._solve_running_steady_state(
+                    run_config,
+                    scenario,
+                    state,
+                    moving,
+                    coolant,
+                    refrigerant,
+                    pump,
+                    compressor,
+                    eev,
+                    hot_gas,
+                    coolant_mass_kg,
+                    high_pressure_ceiling_pa,
+                    event_time,
+                )
+                state = steady_initialization.state
+                initial_pid_output = steady_initialization.pid_output
             initial_inventory = moving.inventory(state.moving_boundary())
             actual_initial_mass = (
                 initial_inventory.low_mass_kg + initial_inventory.high_mass_kg
@@ -409,25 +726,18 @@ class SimulationEngine:
             target_refrigerant_energy = (
                 initial_inventory.low_energy_j + initial_inventory.high_energy_j
             )
-            initial_coolant_state = coolant.state_tp(
-                state.tank_temperature_k,
-                run_config.coolant.reference_pressure_pa,
-            )
-            coolant_mass_kg = (
-                initial_coolant_state.density_kg_m3
-                * run_config.tank.volume_m3
-            )
-        except (PropertyError, FloatingPointError, ValueError) as exc:
+        except (PropertyError, FloatingPointError, RuntimeError, ValueError) as exc:
             return self._initialization_failure_result(
                 started,
                 exc,
                 resolved_event_time_s,
+                config=config,
+                scenario=scenario,
             )
 
         initial_mass = configured_charge
 
         pid = PIDController(run_config.controller)
-        initial_pid_output = 0.35 if initially_running else 0.0
         pid_state = PIDState(
             integral=(
                 initial_pid_output / run_config.controller.ki_per_k_s
@@ -435,6 +745,32 @@ class SimulationEngine:
                 else 0.0
             ),
             previous_measurement_k=state.tank_temperature_k,
+        )
+        eev_superheat_controller = EEVSuperheatController(
+            run_config.controller.eev_superheat
+        )
+        eev_superheat_config = run_config.controller.eev_superheat
+        eev_superheat_integral = 0.0
+        if eev_superheat_config.ki_per_k_s > 0.0:
+            eev_superheat_integral = (
+                state.eev_opening
+                - eev_superheat_config.kp_per_k
+                * (
+                    state.evaporator_superheat_k
+                    - eev_superheat_config.setpoint_k
+                )
+            ) / eev_superheat_config.ki_per_k_s
+        eev_superheat_state = EEVSuperheatState(
+            pid=PIDState(
+                integral=eev_superheat_integral,
+                previous_measurement_k=state.evaporator_superheat_k,
+            ),
+            low_superheat_latched=False,
+            running_elapsed_s=(
+                eev_superheat_config.startup_hold_s + 1.0
+                if initially_running
+                else 0.0
+            ),
         )
         compressor_machine = CompressorStateMachine(run_config.controller)
         compressor_state = CompressorRuntimeState(
@@ -453,13 +789,78 @@ class SimulationEngine:
                 0.0,
                 0.0,
                 initially_running,
+                state.compressor_speed_fraction,
             ),
             initially_running,
             initial_pid_output,
             (),
+            eev_superheat_pid_output=(
+                state.eev_opening
+                if eev_superheat_config.enabled
+                else float("nan")
+            ),
+            eev_superheat_error_k=(
+                state.evaporator_superheat_k - eev_superheat_config.setpoint_k
+                if eev_superheat_config.enabled
+                else float("nan")
+            ),
+            eev_superheat_integral_term=(
+                eev_superheat_config.ki_per_k_s * eev_superheat_integral
+                if eev_superheat_config.enabled
+                else float("nan")
+            ),
+            eev_control_mode=(
+                "superheat_pid"
+                if eev_superheat_config.enabled and initially_running
+                else (
+                    "compressor_stopped"
+                    if eev_superheat_config.enabled
+                    else "legacy_temperature_map"
+                )
+            ),
         )
 
         events: list[EventRecord] = []
+        if scenario.independent_low_temperature_preset_id is not None:
+            events.append(
+                EventRecord(
+                    0.0,
+                    "independent_low_temperature_analysis_preset_applied",
+                    "warning",
+                    (
+                        "已应用独立低温分析预设 "
+                        f"{scenario.independent_low_temperature_preset_id}："
+                        f"冷媒充注量 {run_config.refrigerant.charge_kg:.6g} kg。"
+                        "该工况不是当前整机充注量下的同机延拓，只用于低流量保护与冻结裕量趋势研究。"
+                    ),
+                )
+            )
+        if scenario.id == ScenarioId.COMPRESSOR_LOCKOUT:
+            events.append(
+                EventRecord(
+                    0.0,
+                    "compressor_lockout_request_schedule",
+                    "info",
+                    (
+                        "最小开停时间对比采用场景注入的方波压缩机请求；"
+                        "该请求不是温度 PID 自然产生，安全保护仍拥有最终否决权。"
+                    ),
+                )
+            )
+        if steady_initialization is not None:
+            events.append(
+                EventRecord(
+                    0.0,
+                    "running_steady_state_initialized",
+                    "info",
+                    (
+                        "正式场景计时前已完成闭环运行稳态求解："
+                        f"缩放导数无穷范数 "
+                        f"{steady_initialization.scaled_derivative_inf_norm:.3e} s⁻¹，"
+                        f"充注量误差 {steady_initialization.mass_error_fraction:.3e}。"
+                    ),
+                )
+            )
         rows: list[dict[str, float | bool | str]] = []
         warnings: list[str] = []
         function_evaluations = 0
@@ -472,6 +873,7 @@ class SimulationEngine:
         cumulative_boundary_energy_j = 0.0
         last_alarm_set: set[str] = set()
         last_lockout_reason = ""
+        last_low_superheat_override = False
         previous_zone_mode = moving.mode_signature(state.moving_boundary())
         model_limit_events_recorded: set[str] = set()
         maximum_pre_projection_mass_error_fraction = 0.0
@@ -481,11 +883,40 @@ class SimulationEngine:
         latest_pre_projection_energy_error_fraction = 0.0
         latest_projection_correction_norm = 0.0
         last_control_sample_time_s = 0.0
+        analytic_steady_hold_used = False
+        analytic_steady_hold_duration_s = 0.0
+        scenario_event_snapshot: dict[str, float | bool] = {}
+        condenser_approach_monitor = _CondenserApproachMonitor(
+            run_config.ambient_temperature_k,
+            run_config.refrigerant.minimum_condenser_outlet_approach_k,
+        )
 
-        def record_scenario_event() -> None:
+        def record_scenario_event(event_values: np.ndarray | None = None) -> None:
             nonlocal scenario_event_occurred, scenario_event_recorded
             if not one_time_event_in_run or scenario_event_recorded:
                 return
+            event_state = (
+                state
+                if event_values is None
+                else _ContinuousState.from_array(event_values)
+            )
+            event_physics = physics(event_time, event_state.as_array())
+            scenario_event_snapshot.update(
+                {
+                    "scenario_event_compressor_running": bool(
+                        command.compressor_running
+                    ),
+                    "scenario_event_compressor_request": bool(
+                        command.actuators.compressor_request
+                    ),
+                "scenario_event_compressor_request_blocked": bool(
+                    command.compressor_request_blocked
+                ),
+                    "scenario_event_compressor_mass_flow_kg_s": float(
+                        event_physics.compressor_refrigerant_mass_flow_kg_s
+                    ),
+                }
+            )
             events.append(
                 EventRecord(
                     event_time,
@@ -536,9 +967,27 @@ class SimulationEngine:
                 high_pressure_ceiling_pa=high_pressure_ceiling_pa,
             )
 
+        def monitor_condenser_approach(
+            sample_time_s: float,
+            sample_physics: _Physics,
+        ) -> None:
+            monitor_event = condenser_approach_monitor.observe(
+                sample_time_s,
+                compressor_running=command.compressor_running,
+                compressor_mass_flow_kg_s=(
+                    sample_physics.compressor_refrigerant_mass_flow_kg_s
+                ),
+                condenser_outlet_temperature_k=(
+                    sample_physics.condenser_outlet_state.temperature_k
+                ),
+            )
+            if monitor_event is not None:
+                events.append(monitor_event)
+
         def commit_control_sample(control_sample, sample_time_s: float) -> None:
             nonlocal protection_state, last_alarm_set
             nonlocal pid_state, compressor_state, last_lockout_reason, command
+            nonlocal eev_superheat_state, last_low_superheat_override
 
             protection_result = control_sample.protection
             protection_state = protection_result.state
@@ -556,6 +1005,31 @@ class SimulationEngine:
 
             pid_result = control_sample.pid
             pid_state = pid_result.state
+            eev_superheat_result = control_sample.eev_superheat
+            if eev_superheat_result is not None:
+                eev_superheat_state = eev_superheat_result.state
+                override_active = (
+                    eev_superheat_result.low_superheat_override_active
+                )
+                if override_active and not last_low_superheat_override:
+                    events.append(
+                        EventRecord(
+                            sample_time_s,
+                            "eev_low_superheat_override",
+                            "warning",
+                            "过热度低于关阀阈值，EEV 低过热度否决已强制关阀。",
+                        )
+                    )
+                elif last_low_superheat_override and not override_active:
+                    events.append(
+                        EventRecord(
+                            sample_time_s,
+                            "eev_low_superheat_recovered",
+                            "info",
+                            "过热度达到恢复阈值，EEV 已退出低过热度关阀否决。",
+                        )
+                    )
+                last_low_superheat_override = override_active
             mapped = control_sample.actuators
             decision = control_sample.compressor
             compressor_state = decision.state
@@ -602,6 +1076,36 @@ class SimulationEngine:
                 protection_result.alarms,
                 decision.blocked,
                 lockout_remaining_s,
+                eev_superheat_pid_output=(
+                    eev_superheat_result.pid.output
+                    if eev_superheat_result is not None
+                    else float("nan")
+                ),
+                eev_superheat_error_k=(
+                    eev_superheat_result.error_k
+                    if eev_superheat_result is not None
+                    else float("nan")
+                ),
+                eev_superheat_integral_term=(
+                    eev_superheat_result.pid.integral_term
+                    if eev_superheat_result is not None
+                    else float("nan")
+                ),
+                eev_superheat_integral_held=(
+                    eev_superheat_result.integral_held
+                    if eev_superheat_result is not None
+                    else False
+                ),
+                eev_low_superheat_override_active=(
+                    eev_superheat_result.low_superheat_override_active
+                    if eev_superheat_result is not None
+                    else False
+                ),
+                eev_control_mode=(
+                    eev_superheat_result.mode
+                    if eev_superheat_result is not None
+                    else "legacy_temperature_map"
+                ),
             )
 
         try:
@@ -643,9 +1147,126 @@ class SimulationEngine:
                     coolant_mass_kg,
                 )
             )
+            monitor_condenser_approach(0.0, initial_physics)
             if scenario_event_occurred:
                 record_scenario_event()
             next_output = run_config.solver.output_period_s
+
+            analytic_hold_protection_clear = False
+            if (
+                steady_initialization is not None
+                and steady_initialization.scaled_derivative_inf_norm <= 1.0e-6
+                and one_time_event_in_run
+                and event_time > 0.0
+            ):
+                initial_protection_probe = protection.update(
+                    protection_state,
+                    state.flow_m3_s / run_config.pump.nominal_flow_m3_s,
+                    min(
+                        state.evaporator_wall_two_phase_k,
+                        state.evaporator_wall_superheat_k,
+                    ),
+                    state.low_pressure_pa,
+                    state.high_pressure_pa,
+                    0.0,
+                )
+                analytic_hold_protection_clear = (
+                    not initial_protection_probe.trip
+                    and not initial_protection_probe.alarms
+                )
+
+            # A successfully solved running equilibrium has no physical
+            # evolution before a one-time disturbance.  Advancing that exact
+            # baseline with a stiff integrator only lets property/Jacobian
+            # round-off create artificial relaxation and can be much slower
+            # than the actual post-step transient.  Hold the state analytically
+            # to the event, while still emitting the requested baseline grid
+            # and advancing eligible controller dwell timers.  Only
+            # machine-precision equilibria with no active protection condition
+            # qualify; approximate or protection-relevant initializations remain
+            # fully integrated so safety dwell timers cannot be skipped.
+            if (
+                steady_initialization is not None
+                and steady_initialization.scaled_derivative_inf_norm <= 1.0e-6
+                and one_time_event_in_run
+                and event_time > 0.0
+                and analytic_hold_protection_clear
+            ):
+                analytic_steady_hold_used = True
+                analytic_steady_hold_duration_s = event_time
+                baseline_boundary_power_w = self._total_boundary_power(
+                    initial_physics,
+                    state,
+                    run_config,
+                )
+                baseline_refrigerant_storage_w = (
+                    initial_physics.evaporator_heat_w
+                    + initial_physics.compressor_refrigerant_power_w
+                    - initial_physics.condenser_refrigerant_heat_w
+                )
+                while next_output < event_time - time_tolerance_s:
+                    sample_boundary_energy_j = (
+                        baseline_boundary_power_w * next_output
+                    )
+                    sample_target_refrigerant_energy_j = (
+                        target_refrigerant_energy
+                        + baseline_refrigerant_storage_w * next_output
+                    )
+                    rows.append(
+                        self._row(
+                            next_output,
+                            state,
+                            command,
+                            initial_physics,
+                            moving,
+                            initial_mass,
+                            run_config,
+                            sample_boundary_energy_j,
+                            sample_target_refrigerant_energy_j,
+                            coolant_mass_kg,
+                        )
+                    )
+                    next_output += run_config.solver.output_period_s
+
+                cumulative_boundary_energy_j += (
+                    baseline_boundary_power_w * event_time
+                )
+                target_refrigerant_energy += (
+                    baseline_refrigerant_storage_w * event_time
+                )
+                t = event_time
+                compressor_state = replace(
+                    compressor_state,
+                    elapsed_in_state_s=(
+                        compressor_state.elapsed_in_state_s + event_time
+                    ),
+                )
+                eev_superheat_state = replace(
+                    eev_superheat_state,
+                    running_elapsed_s=(
+                        eev_superheat_state.running_elapsed_s + event_time
+                    ),
+                )
+                last_control_sample_time_s = t
+                record_scenario_event()
+                event_physics = physics(t, state.as_array())
+                monitor_condenser_approach(t, event_physics)
+                rows.append(
+                    self._row(
+                        t,
+                        state,
+                        command,
+                        event_physics,
+                        moving,
+                        initial_mass,
+                        run_config,
+                        cumulative_boundary_energy_j,
+                        target_refrigerant_energy,
+                        coolant_mass_kg,
+                    )
+                )
+                while next_output <= event_time + time_tolerance_s:
+                    next_output += run_config.solver.output_period_s
 
             while t < duration - 1.0e-12:
                 interval = min(run_config.controller.control_period_s, duration - t)
@@ -678,6 +1299,16 @@ class SimulationEngine:
                     pid_controller=pid,
                     compressor_machine=compressor_machine,
                     protection_monitor=protection,
+                    eev_superheat_state=eev_superheat_state,
+                    evaporator_superheat_k=state.evaporator_superheat_k,
+                    eev_superheat_controller=eev_superheat_controller,
+                    compressor_request_override=(
+                        self._scenario_compressor_request_override(
+                            t,
+                            scenario,
+                            event_time,
+                        )
+                    ),
                 )
                 commit_control_sample(control_sample, t)
                 last_control_sample_time_s = t
@@ -696,103 +1327,277 @@ class SimulationEngine:
                 values = state.as_array()
                 interval_boundary_energy_j = 0.0
                 interval_refrigerant_energy_j = 0.0
+                force_control_endpoint_event_row = False
                 for segment_end in segment_ends:
-                    requested_output_times: list[float] = []
-                    candidate_output = next_output
-                    include_segment_endpoint = segment_end < target_time - time_tolerance_s
-                    while candidate_output < segment_end - time_tolerance_s or (
-                        include_segment_endpoint
-                        and candidate_output <= segment_end + time_tolerance_s
-                    ):
-                        if candidate_output > t + time_tolerance_s:
-                            requested_output_times.append(float(candidate_output))
-                        candidate_output += run_config.solver.output_period_s
-                    (
-                        values,
-                        attempted_methods,
-                        retried,
-                        evaluations,
-                        segment_boundary_energy_j,
-                        segment_refrigerant_energy_j,
-                        saved_points,
-                    ) = self._integrate_interval(
-                        physics,
-                        t,
-                        segment_end,
-                        values,
-                        run_config,
-                        requested_output_times,
+                    is_event_endpoint = bool(
+                        one_time_event_in_run
+                        and not scenario_event_recorded
+                        and abs(segment_end - event_time) <= time_tolerance_s
                     )
-                    for (
-                        sample_time_s,
-                        sample_values,
-                        sample_boundary_energy_j,
-                        sample_refrigerant_energy_j,
-                    ) in saved_points:
-                        sample_state = self._sanitize(
-                            _ContinuousState.from_array(sample_values),
+                    is_mid_interval_event_endpoint = bool(
+                        is_event_endpoint
+                        and segment_end < target_time - time_tolerance_s
+                    )
+                    if is_event_endpoint:
+                        if segment_end >= target_time - time_tolerance_s:
+                            # At a control endpoint, save the post-projection
+                            # state below.  A mid-interval event keeps its exact
+                            # discrete/flow state in summary metadata without
+                            # adding an unprojected inventory row.
+                            force_control_endpoint_event_row = True
+                    while t < segment_end - time_tolerance_s:
+                        requested_output_times: list[float] = []
+                        candidate_output = next_output
+                        include_segment_endpoint = (
+                            segment_end < target_time - time_tolerance_s
+                        )
+                        while candidate_output < segment_end - time_tolerance_s or (
+                            include_segment_endpoint
+                            and candidate_output <= segment_end + time_tolerance_s
+                        ):
+                            if (
+                                candidate_output > t + time_tolerance_s
+                                and not (
+                                    is_mid_interval_event_endpoint
+                                    and abs(candidate_output - event_time)
+                                    <= time_tolerance_s
+                                )
+                            ):
+                                requested_output_times.append(float(candidate_output))
+                            candidate_output += run_config.solver.output_period_s
+
+                        integration = self._integrate_interval(
+                            physics,
+                            t,
+                            segment_end,
+                            values,
+                            run_config,
+                            requested_output_times,
+                            detect_safety_events=(
+                                run_config.protection.enabled
+                                and not protection_state.latched
+                            ),
+                        )
+                        values = integration.values
+                        for (
+                            sample_time_s,
+                            sample_values,
+                            sample_boundary_energy_j,
+                            sample_refrigerant_energy_j,
+                        ) in integration.saved_points:
+                            sample_state = self._sanitize(
+                                _ContinuousState.from_array(sample_values),
+                                run_config,
+                                high_pressure_ceiling_pa,
+                                moving,
+                            )
+                            sample_physics = physics(
+                                sample_time_s, sample_state.as_array()
+                            )
+                            sample_inventory = moving.inventory(
+                                sample_state.moving_boundary()
+                            )
+                            sample_mass_error = (
+                                sample_inventory.low_mass_kg
+                                + sample_inventory.high_mass_kg
+                                - initial_mass
+                            ) / initial_mass
+                            sample_energy_error = (
+                                sample_inventory.low_energy_j
+                                + sample_inventory.high_energy_j
+                                - (
+                                    target_refrigerant_energy
+                                    + interval_refrigerant_energy_j
+                                    + sample_refrigerant_energy_j
+                                )
+                            ) / max(
+                                abs(
+                                    target_refrigerant_energy
+                                    + interval_refrigerant_energy_j
+                                    + sample_refrigerant_energy_j
+                                ),
+                                1.0,
+                            )
+                            rows.append(
+                                self._row(
+                                    sample_time_s,
+                                    sample_state,
+                                    command,
+                                    sample_physics,
+                                    moving,
+                                    initial_mass,
+                                    run_config,
+                                    cumulative_boundary_energy_j
+                                    + interval_boundary_energy_j
+                                    + sample_boundary_energy_j,
+                                    target_refrigerant_energy
+                                    + interval_refrigerant_energy_j
+                                    + sample_refrigerant_energy_j,
+                                    coolant_mass_kg,
+                                    sample_mass_error,
+                                    sample_energy_error,
+                                    0.0,
+                                )
+                            )
+                            while next_output <= sample_time_s + time_tolerance_s:
+                                next_output += run_config.solver.output_period_s
+                        function_evaluations += integration.function_evaluations
+                        fallback_used = fallback_used or integration.fallback_used
+                        methods_used.extend(integration.attempted_methods)
+                        interval_boundary_energy_j += integration.boundary_energy_j
+                        interval_refrigerant_energy_j += (
+                            integration.refrigerant_energy_j
+                        )
+                        previous_t = t
+                        t = integration.reached_time_s
+
+                        if is_mid_interval_event_endpoint:
+                            event_endpoint_state = self._sanitize(
+                                _ContinuousState.from_array(values),
+                                run_config,
+                                high_pressure_ceiling_pa,
+                                moving,
+                            )
+                            event_endpoint_physics = physics(
+                                t, event_endpoint_state.as_array()
+                            )
+                            monitor_condenser_approach(
+                                t,
+                                event_endpoint_physics,
+                            )
+
+                        if integration.safety_event_code is None:
+                            if t < segment_end - time_tolerance_s:
+                                raise RuntimeError(
+                                    "integrator returned before the requested segment "
+                                    "without a safety event"
+                                )
+                            t = segment_end
+                            break
+
+                        if t < previous_t - time_tolerance_s:
+                            raise RuntimeError("safety event time moved backwards")
+                        state = self._sanitize(
+                            _ContinuousState.from_array(values),
                             run_config,
                             high_pressure_ceiling_pa,
                             moving,
                         )
-                        sample_physics = physics(sample_time_s, sample_state.as_array())
-                        sample_inventory = moving.inventory(sample_state.moving_boundary())
-                        sample_mass_error = (
-                            sample_inventory.low_mass_kg
-                            + sample_inventory.high_mass_kg
+                        monitor_condenser_approach(
+                            t,
+                            physics(t, state.as_array()),
+                        )
+                        flow_ratio_at_trip = (
+                            state.flow_m3_s / run_config.pump.nominal_flow_m3_s
+                        )
+                        wall_temperature_at_trip = min(
+                            state.evaporator_wall_two_phase_k,
+                            state.evaporator_wall_superheat_k,
+                        )
+                        low_pressure_at_trip = state.low_pressure_pa
+                        high_pressure_at_trip = state.high_pressure_pa
+                        if integration.safety_event_code == "high_pressure_trip":
+                            high_pressure_at_trip = max(
+                                high_pressure_at_trip,
+                                run_config.refrigerant.high_pressure_trip_pa,
+                            )
+                        elif integration.safety_event_code == "low_pressure_trip":
+                            low_pressure_at_trip = min(
+                                low_pressure_at_trip,
+                                run_config.refrigerant.low_pressure_trip_pa,
+                            )
+                        elif integration.safety_event_code == "freeze_trip":
+                            wall_temperature_at_trip = min(
+                                wall_temperature_at_trip,
+                                run_config.coolant.freeze_point_k,
+                            )
+
+                        safety_sample = advance_control_sample(
+                            run_config,
+                            pid_state=pid_state,
+                            compressor_state=compressor_state,
+                            protection_state=protection_state,
+                            tank_temperature_k=state.tank_temperature_k,
+                            flow_ratio=flow_ratio_at_trip,
+                            evaporator_wall_k=wall_temperature_at_trip,
+                            low_pressure_pa=low_pressure_at_trip,
+                            high_pressure_pa=high_pressure_at_trip,
+                            eev_opening=state.eev_opening,
+                            hot_gas_opening=state.hot_gas_opening,
+                            heater_output_w=state.heater_output_w,
+                            compressor_speed_fraction=(
+                                state.compressor_speed_fraction
+                            ),
+                            dt_s=max(t - last_control_sample_time_s, 0.0),
+                            pid_controller=pid,
+                            compressor_machine=compressor_machine,
+                            protection_monitor=protection,
+                            eev_superheat_state=eev_superheat_state,
+                            evaporator_superheat_k=(
+                                state.evaporator_superheat_k
+                            ),
+                            eev_superheat_controller=(
+                                eev_superheat_controller
+                            ),
+                            compressor_request_override=(
+                                self._scenario_compressor_request_override(
+                                    t,
+                                    scenario,
+                                    event_time,
+                                )
+                            ),
+                        )
+                        if not safety_sample.protection.trip:
+                            raise RuntimeError(
+                                "continuous safety root did not latch protection"
+                            )
+                        commit_control_sample(safety_sample, t)
+                        last_control_sample_time_s = t
+                        values = state.as_array()
+
+                        trip_physics = physics(t, values)
+                        trip_inventory = moving.inventory(state.moving_boundary())
+                        trip_target_energy_j = (
+                            target_refrigerant_energy
+                            + interval_refrigerant_energy_j
+                        )
+                        trip_mass_error = (
+                            trip_inventory.low_mass_kg
+                            + trip_inventory.high_mass_kg
                             - initial_mass
                         ) / initial_mass
-                        sample_energy_error = (
-                            sample_inventory.low_energy_j
-                            + sample_inventory.high_energy_j
-                            - (
-                                target_refrigerant_energy
-                                + interval_refrigerant_energy_j
-                                + sample_refrigerant_energy_j
-                            )
-                        ) / max(
-                            abs(
-                                target_refrigerant_energy
-                                + interval_refrigerant_energy_j
-                                + sample_refrigerant_energy_j
-                            ),
-                            1.0,
-                        )
+                        trip_energy_error = (
+                            trip_inventory.low_energy_j
+                            + trip_inventory.high_energy_j
+                            - trip_target_energy_j
+                        ) / max(abs(trip_target_energy_j), 1.0)
                         rows.append(
                             self._row(
-                                sample_time_s,
-                                sample_state,
+                                t,
+                                state,
                                 command,
-                                sample_physics,
+                                trip_physics,
                                 moving,
                                 initial_mass,
                                 run_config,
                                 cumulative_boundary_energy_j
-                                + interval_boundary_energy_j
-                                + sample_boundary_energy_j,
-                                target_refrigerant_energy
-                                + interval_refrigerant_energy_j
-                                + sample_refrigerant_energy_j,
+                                + interval_boundary_energy_j,
+                                trip_target_energy_j,
                                 coolant_mass_kg,
-                                sample_mass_error,
-                                sample_energy_error,
+                                trip_mass_error,
+                                trip_energy_error,
                                 0.0,
                             )
                         )
-                        while next_output <= sample_time_s + time_tolerance_s:
+                        while next_output <= t + time_tolerance_s:
                             next_output += run_config.solver.output_period_s
-                    function_evaluations += evaluations
-                    fallback_used = fallback_used or retried
-                    methods_used.extend(attempted_methods)
-                    interval_boundary_energy_j += segment_boundary_energy_j
-                    interval_refrigerant_energy_j += segment_refrigerant_energy_j
-                    t = segment_end
+
                     if (
                         one_time_event_in_run
                         and not scenario_event_recorded
                         and t + time_tolerance_s >= event_time
                     ):
-                        record_scenario_event()
+                        record_scenario_event(values)
                 unprojected_state = _ContinuousState.from_array(values)
                 state = self._sanitize(
                     unprojected_state,
@@ -887,6 +1692,8 @@ class SimulationEngine:
                         f"requested charge {initial_mass:g} kg: charge projection failed "
                         f"with relative mass error {projected_error:.6g}"
                     )
+                projected_endpoint_physics = physics(t, state.as_array())
+                monitor_condenser_approach(t, projected_endpoint_physics)
                 if t + time_tolerance_s >= duration and not protection_state.latched:
                     endpoint_sample = advance_control_sample(
                         run_config,
@@ -911,6 +1718,16 @@ class SimulationEngine:
                         pid_controller=pid,
                         compressor_machine=compressor_machine,
                         protection_monitor=protection,
+                        eev_superheat_state=eev_superheat_state,
+                        evaporator_superheat_k=state.evaporator_superheat_k,
+                        eev_superheat_controller=eev_superheat_controller,
+                        compressor_request_override=(
+                            self._scenario_compressor_request_override(
+                                t,
+                                scenario,
+                                event_time,
+                            )
+                        ),
                     )
                     if endpoint_sample.protection.trip:
                         commit_control_sample(endpoint_sample, t)
@@ -925,7 +1742,11 @@ class SimulationEngine:
                         )
                     )
                     previous_zone_mode = current_zone_mode
-                if t + 1.0e-9 >= next_output or t + 1.0e-9 >= duration:
+                if (
+                    t + 1.0e-9 >= next_output
+                    or t + 1.0e-9 >= duration
+                    or force_control_endpoint_event_row
+                ):
                     observed = physics(t, state.as_array())
                     rows.append(
                         self._row(
@@ -998,6 +1819,7 @@ class SimulationEngine:
             maximum_projection_correction_norm=maximum_projection_correction_norm,
         )
         summary = self._summary(frame, events, run_config, resolved_event_time_s)
+        summary.update(condenser_approach_monitor.summary())
         summary["model_state_limit_active"] = bool(model_limit_events_recorded)
         summary["maximum_pre_projection_mass_error_fraction"] = (
             maximum_pre_projection_mass_error_fraction
@@ -1014,6 +1836,48 @@ class SimulationEngine:
         summary["initialization_steady"] = (
             initialization_steady if "initialization_steady" in locals() else False
         )
+        summary["steady_state_initialization_used"] = steady_initialization is not None
+        summary["independent_low_temperature_analysis_preset"] = bool(
+            scenario.independent_low_temperature_preset_id is not None
+        )
+        summary["independent_low_temperature_preset_id"] = (
+            scenario.independent_low_temperature_preset_id
+        )
+        summary["scenario_input_refrigerant_charge_kg"] = float(
+            config.refrigerant.charge_kg
+        )
+        summary["scenario_effective_refrigerant_charge_kg"] = float(
+            run_config.refrigerant.charge_kg
+        )
+        summary["scenario_charge_override_applied"] = bool(
+            scenario.refrigerant_charge_override_kg is not None
+        )
+        summary["independent_low_temperature_analysis_disclosure"] = (
+            "独立低温分析预设；不是当前整机充注量下的同机延拓"
+            if scenario.independent_low_temperature_preset_id is not None
+            else None
+        )
+        summary["analytic_steady_hold_used"] = analytic_steady_hold_used
+        summary["analytic_steady_hold_duration_s"] = analytic_steady_hold_duration_s
+        summary["steady_state_initialization_function_evaluations"] = (
+            steady_initialization.function_evaluations
+            if steady_initialization is not None
+            else 0
+        )
+        summary["steady_state_initial_pid_output"] = (
+            steady_initialization.pid_output
+            if steady_initialization is not None
+            else initial_pid_output
+        )
+        summary["compressor_lockout_request_injected"] = bool(
+            scenario.id == ScenarioId.COMPRESSOR_LOCKOUT
+        )
+        summary["compressor_lockout_request_segment_s"] = (
+            self._compressor_lockout_segment_s(event_time)
+            if scenario.id == ScenarioId.COMPRESSOR_LOCKOUT
+            else None
+        )
+        summary.update(scenario_event_snapshot)
         summary["completed"] = bool(
             success and t + time_tolerance_s >= duration
         )
@@ -1022,11 +1886,44 @@ class SimulationEngine:
     @staticmethod
     def _initialization_failure_result(
         started: float,
-        error: PropertyError | FloatingPointError | ValueError,
+        error: PropertyError | FloatingPointError | RuntimeError | ValueError,
         resolved_event_time_s: float | None = None,
+        *,
+        config: SimulationConfig | None = None,
+        scenario: ScenarioSpec | None = None,
     ) -> SimulationResult:
         message = f"simulation stopped: {error}"
         events = [EventRecord(0.0, "solver_failure", "error", message)]
+        input_charge_kg = (
+            float(config.refrigerant.charge_kg) if config is not None else None
+        )
+        charge_override_kg = (
+            scenario.refrigerant_charge_override_kg
+            if scenario is not None
+            else None
+        )
+        effective_charge_kg = (
+            float(charge_override_kg)
+            if charge_override_kg is not None
+            else input_charge_kg
+        )
+        preset_id = (
+            scenario.independent_low_temperature_preset_id
+            if scenario is not None
+            else None
+        )
+        if preset_id is not None:
+            events.append(
+                EventRecord(
+                    0.0,
+                    "independent_low_temperature_analysis_preset_applied",
+                    "warning",
+                    (
+                        f"已选择独立低温分析预设 {preset_id}，但初始化失败。"
+                        "该工况不是当前整机充注量下的同机延拓。"
+                    ),
+                )
+            )
         diagnostics = SolverDiagnostics(
             success=False,
             message=message,
@@ -1044,9 +1941,443 @@ class SimulationEngine:
                 "completed": False,
                 "rows": 0.0,
                 "resolved_event_time_s": resolved_event_time_s,
+                "steady_state_initialization_used": False,
+                "independent_low_temperature_analysis_preset": bool(
+                    preset_id is not None
+                ),
+                "independent_low_temperature_preset_id": preset_id,
+                "scenario_input_refrigerant_charge_kg": input_charge_kg,
+                "scenario_effective_refrigerant_charge_kg": effective_charge_kg,
+                "scenario_charge_override_applied": bool(
+                    charge_override_kg is not None
+                ),
+                "independent_low_temperature_analysis_disclosure": (
+                    "独立低温分析预设；不是当前整机充注量下的同机延拓"
+                    if preset_id is not None
+                    else None
+                ),
+                "analytic_steady_hold_used": False,
+                "analytic_steady_hold_duration_s": 0.0,
             },
             events,
             diagnostics,
+        )
+
+    def _solve_running_steady_state(
+        self,
+        config: SimulationConfig,
+        scenario: ScenarioSpec,
+        initial_state: _ContinuousState,
+        moving: MovingBoundaryModel,
+        coolant: CoolantPropertyBackend,
+        refrigerant: CoolPropRefrigerantBackend,
+        pump: PumpModel,
+        compressor: CompressorModel,
+        eev: ValveModel,
+        hot_gas: ValveModel,
+        coolant_mass_kg: float,
+        high_pressure_ceiling_pa: float,
+        event_time_s: float,
+    ) -> _SteadyInitialization:
+        """Solve a charge-matched closed-loop running equilibrium before a step."""
+
+        if least_squares is None:
+            raise RuntimeError(
+                "closed-loop running steady-state initialization requires SciPy"
+            )
+
+        state_scales = np.asarray(
+            [
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                max(config.pump.nominal_flow_m3_s, 1.0e-12),
+                1.0e6,
+                1.0e6,
+                1.0,
+                10.0,
+                1.0,
+                1.0,
+                10.0,
+                1.0,
+                1.0,
+                max(config.controller.heater_max_w, 1.0),
+                1.0,
+            ],
+            dtype=float,
+        )
+        setpoint_k = config.tank.setpoint_k
+        ambient_k = config.ambient_temperature_k
+        minimum_speed = config.compressor.minimum_speed_fraction
+        # ``least_squares`` requires every lower bound to be strictly below
+        # its upper bound.  A fixed-speed compressor legitimately has
+        # ``minimum_speed_fraction == 1``; give that optimization coordinate a
+        # microscopic numerical interval instead of skipping the entire
+        # running-equilibrium solve.  The controller target remains exactly
+        # 1.0, so the speed derivative drives the solution to the physical
+        # fixed-speed boundary.
+        steady_speed_lower = min(minimum_speed, 1.0 - 1.0e-6)
+        independent_eev = config.controller.eev_superheat.enabled
+        superheat_config = config.controller.eev_superheat
+        # A configured zero approach is still a physical inequality:
+        # while rejecting heat, the condenser outlet must not be colder than
+        # the external sink.  Treating zero as "disabled" admitted a
+        # thermodynamically contradictory steady branch (Q_cond > 0 with an
+        # outlet below ambient).  The field is non-negative by validation, so
+        # the constraint is always meaningful.
+        enforce_condenser_approach = True
+        minimum_low_pressure = max(
+            _MINIMUM_LOW_PRESSURE_PA * 1.01,
+            config.refrigerant.low_pressure_trip_pa * 1.01,
+        )
+        maximum_high_pressure = min(
+            config.refrigerant.high_pressure_trip_pa * 0.98,
+            high_pressure_ceiling_pa * 0.98,
+        )
+        if maximum_high_pressure <= minimum_low_pressure * 1.2:
+            raise ValueError(
+                "closed-loop running steady-state pressure bounds are infeasible"
+            )
+
+        lower_physical = np.asarray(
+            [
+                max(221.0, setpoint_k - 0.10),
+                max(221.0, setpoint_k - 5.0),
+                max(181.0, setpoint_k - 80.0),
+                max(181.0, setpoint_k - 80.0),
+                max(201.0, ambient_k - 30.0),
+                max(201.0, ambient_k - 30.0),
+                max(201.0, ambient_k - 30.0),
+                0.50 * config.pump.nominal_flow_m3_s,
+                minimum_low_pressure,
+                max(minimum_low_pressure * 1.20, 0.50 * initial_state.high_pressure_pa),
+                max(config.evaporator.minimum_zone_fraction, 0.02),
+                (
+                    max(0.1, superheat_config.low_superheat_close_k + 0.05)
+                    if independent_eev
+                    else 2.0
+                ),
+                max(config.condenser.minimum_zone_fraction, 0.02),
+                0.20,
+                2.0,
+                0.0,
+                0.0,
+                0.0,
+                steady_speed_lower,
+            ],
+            dtype=float,
+        )
+        upper_physical = np.asarray(
+            [
+                min(379.0, setpoint_k + 0.20),
+                min(449.0, setpoint_k + 40.0),
+                min(399.0, setpoint_k + 40.0),
+                min(399.0, setpoint_k + 40.0),
+                min(449.0, ambient_k + 120.0),
+                min(449.0, ambient_k + 120.0),
+                min(449.0, ambient_k + 120.0),
+                1.50 * config.pump.nominal_flow_m3_s,
+                min(
+                    maximum_high_pressure / 1.20,
+                    max(
+                        2.50e6,
+                        1.25
+                        * config.refrigerant.running_initial_low_pressure_pa,
+                    ),
+                ),
+                maximum_high_pressure,
+                0.98,
+                max(config.refrigerant.maximum_evaporator_superheat_k - 2.0, 2.1),
+                0.60,
+                0.90,
+                max(config.refrigerant.maximum_condenser_subcool_k - 2.0, 2.1),
+                1.0,
+                1.0,
+                config.controller.heater_max_w,
+                1.0,
+            ],
+            dtype=float,
+        )
+        if np.any(lower_physical >= upper_physical):
+            raise ValueError(
+                "closed-loop running steady-state state bounds are infeasible"
+            )
+        lower = np.concatenate((lower_physical / state_scales, [0.0]))
+        upper = np.concatenate((upper_physical / state_scales, [1.0]))
+        initial_vector = np.concatenate(
+            (initial_state.as_array() / state_scales, [0.20])
+        )
+        initial_vector = np.minimum(
+            np.maximum(initial_vector, lower + 1.0e-8),
+            upper - 1.0e-8,
+        )
+        residual_size = (
+            43
+            + int(independent_eev)
+            + int(enforce_condenser_approach)
+        )
+
+        def residual(
+            vector: np.ndarray,
+            *,
+            include_condenser_approach: bool = True,
+        ) -> np.ndarray:
+            state = _ContinuousState.from_array(vector[:19] * state_scales)
+            pid_output = float(vector[19])
+            try:
+                bounded_state = self._sanitize(
+                    state,
+                    config,
+                    high_pressure_ceiling_pa,
+                    moving,
+                )
+                bound_gap = (
+                    state.as_array() - bounded_state.as_array()
+                ) / state_scales
+                error_k = state.tank_temperature_k - setpoint_k
+                targets = map_temperature_demand(
+                    pid_output,
+                    error_k,
+                    True,
+                    config,
+                )
+                if independent_eev:
+                    targets = replace(targets, eev_target=state.eev_opening)
+                command = _RuntimeCommand(
+                    targets,
+                    True,
+                    pid_output,
+                    (),
+                    eev_superheat_pid_output=(
+                        state.eev_opening if independent_eev else float("nan")
+                    ),
+                    eev_superheat_error_k=(
+                        state.evaporator_superheat_k - superheat_config.setpoint_k
+                        if independent_eev
+                        else float("nan")
+                    ),
+                    eev_control_mode=(
+                        "superheat_pid"
+                        if independent_eev
+                        else "legacy_temperature_map"
+                    ),
+                )
+                observed = self._physics(
+                    0.0,
+                    state.as_array(),
+                    command,
+                    config,
+                    scenario,
+                    event_time_s,
+                    moving,
+                    coolant,
+                    refrigerant,
+                    pump,
+                    compressor,
+                    eev,
+                    hot_gas,
+                    coolant_mass_kg,
+                    scenario_event_occurred=False,
+                    high_pressure_ceiling_pa=high_pressure_ceiling_pa,
+                )
+                inventory = moving.inventory(state.moving_boundary())
+                mass_error = (
+                    inventory.low_mass_kg
+                    + inventory.high_mass_kg
+                    - config.refrigerant.charge_kg
+                ) / config.refrigerant.charge_kg
+                pressure_order_error = max(
+                    state.low_pressure_pa * 1.001 - state.high_pressure_pa,
+                    0.0,
+                ) / 1.0e6
+                zone_sum_error = max(
+                    state.condenser_superheat_fraction
+                    + state.condenser_two_phase_fraction
+                    - 0.98,
+                    0.0,
+                )
+                request_error = 0.0 if targets.compressor_request else 1.0
+                closed_loop_constraints = [
+                    10.0 * mass_error,
+                    (state.tank_temperature_k - setpoint_k) / 0.20,
+                    10.0 * pressure_order_error,
+                    10.0 * zone_sum_error,
+                    10.0 * request_error,
+                ]
+                if independent_eev:
+                    closed_loop_constraints.append(
+                        state.evaporator_superheat_k
+                        - superheat_config.setpoint_k
+                    )
+                if enforce_condenser_approach and include_condenser_approach:
+                    minimum_outlet_k = (
+                        config.ambient_temperature_k
+                        + config.refrigerant.minimum_condenser_outlet_approach_k
+                    )
+                    closed_loop_constraints.append(
+                        max(
+                            minimum_outlet_k
+                            - observed.condenser_outlet_state.temperature_k,
+                            0.0,
+                        )
+                    )
+                values = np.concatenate(
+                    (
+                        observed.derivative / state_scales,
+                        closed_loop_constraints,
+                        5.0 * bound_gap,
+                    )
+                )
+                expected_size = residual_size - int(
+                    enforce_condenser_approach
+                    and not include_condenser_approach
+                )
+                if values.size != expected_size or not np.all(np.isfinite(values)):
+                    raise FloatingPointError("steady-state residual is not finite")
+                return values
+            except (PropertyError, FloatingPointError, ValueError):
+                expected_size = residual_size - int(
+                    enforce_condenser_approach
+                    and not include_condenser_approach
+                )
+                return np.full(expected_size, 1.0e3, dtype=float)
+
+        # The physical condenser-outlet inequality can introduce an additional
+        # local minimum when the generic pressure seed is far from the
+        # charge-matched running branch.  First continue from the unconstrained
+        # equilibrium, then apply the inequality.  This is a numerical
+        # homotopy only: the final solution is always checked with the full
+        # physical residual below.
+        solve_seed = initial_vector
+        warm_start_nfev = 0
+        if enforce_condenser_approach:
+            warm_solution = least_squares(
+                lambda vector: residual(
+                    vector,
+                    include_condenser_approach=False,
+                ),
+                initial_vector,
+                bounds=(lower, upper),
+                x_scale="jac",
+                ftol=1.0e-11,
+                xtol=1.0e-11,
+                gtol=1.0e-11,
+                max_nfev=400,
+            )
+            warm_start_nfev = int(warm_solution.nfev)
+            if warm_solution.success and np.all(np.isfinite(warm_solution.x)):
+                solve_seed = warm_solution.x
+
+        solution = least_squares(
+            residual,
+            solve_seed,
+            bounds=(lower, upper),
+            x_scale="jac",
+            ftol=1.0e-11,
+            xtol=1.0e-11,
+            gtol=1.0e-11,
+            max_nfev=400,
+        )
+        solved_state = _ContinuousState.from_array(
+            solution.x[:19] * state_scales
+        )
+        solved_pid_output = float(solution.x[19])
+        final_residual = residual(solution.x)
+        derivative_norm = float(np.max(np.abs(final_residual[:19])))
+        dominant_derivative_index = int(
+            np.argmax(np.abs(final_residual[:19]))
+        )
+        dominant_derivative_name = fields(_ContinuousState)[
+            dominant_derivative_index
+        ].name
+        solved_inventory = moving.inventory(solved_state.moving_boundary())
+        mass_error_fraction = (
+            solved_inventory.low_mass_kg
+            + solved_inventory.high_mass_kg
+            - config.refrigerant.charge_kg
+        ) / config.refrigerant.charge_kg
+        solved_targets = map_temperature_demand(
+            solved_pid_output,
+            solved_state.tank_temperature_k - setpoint_k,
+            True,
+            config,
+        )
+        if independent_eev:
+            solved_targets = replace(
+                solved_targets,
+                eev_target=solved_state.eev_opening,
+            )
+        solved_observed = self._physics(
+            0.0,
+            solved_state.as_array(),
+            _RuntimeCommand(solved_targets, True, solved_pid_output, ()),
+            config,
+            scenario,
+            event_time_s,
+            moving,
+            coolant,
+            refrigerant,
+            pump,
+            compressor,
+            eev,
+            hot_gas,
+            coolant_mass_kg,
+            scenario_event_occurred=False,
+            high_pressure_ceiling_pa=high_pressure_ceiling_pa,
+        )
+        condenser_approach_error_k = (
+            config.ambient_temperature_k
+            + config.refrigerant.minimum_condenser_outlet_approach_k
+            - solved_observed.condenser_outlet_state.temperature_k
+        )
+        if (
+            not solution.success
+            or not np.all(np.isfinite(solution.x))
+            or derivative_norm > 2.0e-2
+            or abs(mass_error_fraction) > 2.0e-4
+            or abs(solved_state.tank_temperature_k - setpoint_k) > 2.0e-2
+            or (
+                independent_eev
+                and abs(
+                    solved_state.evaporator_superheat_k
+                    - superheat_config.setpoint_k
+                )
+                > 5.0e-2
+            )
+            or (
+                enforce_condenser_approach
+                and condenser_approach_error_k > 5.0e-2
+            )
+            or float(np.max(np.abs(final_residual[-19:]))) > 2.0e-5
+        ):
+            raise ValueError(
+                "closed-loop running steady-state initialization did not converge: "
+                f"scaled derivative norm={derivative_norm:.3e} s^-1, "
+                f"dominant derivative={dominant_derivative_name} "
+                f"({final_residual[dominant_derivative_index]:.3e} s^-1), "
+                f"charge error={mass_error_fraction:.3e}, "
+                f"tank error={solved_state.tank_temperature_k - setpoint_k:.3e} K, "
+                f"superheat error={solved_state.evaporator_superheat_k - superheat_config.setpoint_k:.3e} K, "
+                f"pid={solved_pid_output:.3f}, eev={solved_state.eev_opening:.3f}, "
+                f"hot_gas={solved_state.hot_gas_opening:.3f}, "
+                f"load/coolant/evaporator heat="
+                f"{solved_observed.load_to_coolant_heat_w:.1f}/"
+                f"{solved_observed.coolant_to_evaporator_heat_w:.1f}/"
+                f"{solved_observed.evaporator_heat_w:.1f} W, "
+                f"bound gap={float(np.max(np.abs(final_residual[-19:]))):.3e}, "
+                f"condenser approach error={condenser_approach_error_k:.3e} K, "
+                f"solver_success={solution.success}, nfev={solution.nfev}"
+            )
+        return _SteadyInitialization(
+            state=solved_state,
+            pid_output=solved_pid_output,
+            scaled_derivative_inf_norm=derivative_norm,
+            mass_error_fraction=mass_error_fraction,
+            function_evaluations=warm_start_nfev + int(solution.nfev),
         )
 
     @staticmethod
@@ -1057,6 +2388,7 @@ class SimulationEngine:
         load_fraction: float = 0.5,
         high_pressure_ceiling_pa: float | None = None,
         coolant: CoolantPropertyBackend | None = None,
+        initial_pid_output: float = 0.35,
     ) -> _ContinuousState:
         refrigerant_state = SimulationEngine._matched_initial_refrigerant_state(
             config,
@@ -1125,10 +2457,28 @@ class SimulationEngine:
             condenser_superheat_fraction=refrigerant_state.condenser_superheat_fraction,
             condenser_two_phase_fraction=refrigerant_state.condenser_two_phase_fraction,
             condenser_subcool_k=refrigerant_state.condenser_subcool_k,
-            eev_opening=0.43 if running else 0.12,
+            eev_opening=(
+                config.controller.eev_superheat.startup_opening
+                if running and config.controller.eev_superheat.enabled
+                else (
+                    (0.12 + 0.88 * initial_pid_output)
+                    if running
+                    else (
+                        0.0
+                        if config.controller.eev_superheat.enabled
+                        else 0.12
+                    )
+                )
+            ),
             hot_gas_opening=0.0,
             heater_output_w=0.0,
-            compressor_speed_fraction=1.0 if running else 0.0,
+            compressor_speed_fraction=(
+                config.compressor.minimum_speed_fraction
+                + (1.0 - config.compressor.minimum_speed_fraction)
+                * max(initial_pid_output, 0.0)
+                if running
+                else 0.0
+            ),
         )
         return SimulationEngine._sanitize(
             state,
@@ -1330,6 +2680,71 @@ class SimulationEngine:
                 5.0,
             )
 
+        # A warm, pressure-equalized start must be initialized near the
+        # saturation pressure implied by the surrounding thermal state.  If
+        # charge were matched only by lowering pressure with fixed phase-zone
+        # fractions, R410A could start near -10 °C saturation while every wall
+        # and coolant node is near 30 °C.  That artificial mismatch creates a
+        # heat pulse, EEV chatter and a false low-pressure trip.  For presets
+        # using the independent superheat loop, first match charge by moving
+        # the phase boundaries at the warm equalized pressure.  Retain the
+        # legacy pressure interpolation below as a compatibility fallback.
+        if config.controller.eev_superheat.enabled:
+            try:
+                target_saturation_k = min(
+                    config.tank.initial_temperature_k,
+                    config.ambient_temperature_k,
+                )
+                warm_low_pressure = low_pressure_min
+                warm_high_pressure = high_pressure_max / equalized_pressure_ratio
+                low_saturation_k = moving.properties.saturation_temperature(
+                    warm_low_pressure,
+                    1.0,
+                )
+                high_saturation_k = moving.properties.saturation_temperature(
+                    warm_high_pressure,
+                    1.0,
+                )
+                if low_saturation_k <= target_saturation_k <= high_saturation_k:
+                    for _ in range(80):
+                        midpoint_pressure = 0.5 * (
+                            warm_low_pressure + warm_high_pressure
+                        )
+                        midpoint_saturation_k = (
+                            moving.properties.saturation_temperature(
+                                midpoint_pressure,
+                                1.0,
+                            )
+                        )
+                        if midpoint_saturation_k < target_saturation_k:
+                            warm_low_pressure = midpoint_pressure
+                        else:
+                            warm_high_pressure = midpoint_pressure
+                    warm_pressure = 0.5 * (
+                        warm_low_pressure + warm_high_pressure
+                    )
+                    warm_minimum_inventory = MovingBoundaryState(
+                        warm_pressure,
+                        warm_pressure * equalized_pressure_ratio,
+                        evaporator_min,
+                        max(
+                            config.controller.eev_superheat.setpoint_k,
+                            config.controller.eev_superheat.low_superheat_reopen_k,
+                        ),
+                        1.0 - 2.0 * condenser_min,
+                        condenser_min,
+                        0.1,
+                    )
+                    warm_reference = stopped_state(warm_pressure)
+                    matched = matched_between(
+                        warm_minimum_inventory,
+                        warm_reference,
+                    )
+                    if matched is not None:
+                        return matched
+            except (PropertyError, FloatingPointError, ValueError):
+                pass
+
         default_low = stopped_state(low_pressure_min)
         default_high = stopped_state(high_pressure_max / equalized_pressure_ratio)
         default_low_mass = total_mass(default_low)
@@ -1345,6 +2760,24 @@ class SimulationEngine:
         return matched
 
     @staticmethod
+    def _compressor_lockout_segment_s(event_time: float) -> float:
+        """Return the half-period of the explicit lockout test request."""
+
+        return max(min(event_time / 9.0, 60.0), 5.0)
+
+    @classmethod
+    def _scenario_compressor_request_override(
+        cls,
+        t: float,
+        scenario: ScenarioSpec,
+        event_time: float,
+    ) -> bool | None:
+        if scenario.id != ScenarioId.COMPRESSOR_LOCKOUT:
+            return None
+        segment_s = cls._compressor_lockout_segment_s(event_time)
+        return int(t // segment_s) % 2 == 0
+
+    @staticmethod
     def _scenario_load_fraction(
         t: float,
         scenario: ScenarioSpec,
@@ -1352,7 +2785,9 @@ class SimulationEngine:
         scenario_event_occurred: bool | None = None,
     ) -> float:
         if scenario.id == ScenarioId.COMPRESSOR_LOCKOUT:
-            segment_s = max(min(event_time / 3.0, 120.0), 5.0)
+            segment_s = SimulationEngine._compressor_lockout_segment_s(
+                event_time
+            )
             return (
                 scenario.load_start_fraction
                 if int(t // segment_s) % 2 == 0
@@ -1512,7 +2947,11 @@ class SimulationEngine:
             high_sat_k - max(state.condenser_subcool_k, 0.1),
         )
 
-        speed_target = 1.0 if command.compressor_running else 0.0
+        speed_target = (
+            command.actuators.compressor_speed_target
+            if command.compressor_running
+            else 0.0
+        )
         speed_derivative = (
             speed_target - state.compressor_speed_fraction
         ) / config.compressor.speed_ramp_s
@@ -1529,14 +2968,23 @@ class SimulationEngine:
                 state.low_pressure_pa,
                 low_sat_k + max(state.evaporator_superheat_k, 0.1),
             )
+            # The fixed-dimension inventory model has no independent high-side
+            # vapour enthalpy state while the compressor is stopped.  Use the
+            # high-pressure dew state as a local condenser-inlet proxy instead
+            # of an isentropic compression of the low-side suction state.  The
+            # proxy is not a predicted discharge condition; it only prevents a
+            # zero-flow condenser heat calculation from depending noncausally
+            # on low-side superheat.  A distributed/high-side enthalpy state is
+            # required for a calibrated off-cycle migration model.
+            stopped_high_side_vapor = refrigerant.state_pq(
+                state.high_pressure_pa,
+                1.0,
+            )
             compressor_result = type("OffCompressor", (), {})()
             compressor_result.mass_flow_kg_s = 0.0
             compressor_result.power_w = 0.0
             compressor_result.suction = suction
-            compressor_result.discharge = refrigerant.state_ps(
-                state.high_pressure_pa,
-                suction.entropy_j_kg_k,
-            )
+            compressor_result.discharge = stopped_high_side_vapor
 
         valve_flow = eev.mass_flow(high_liquid, state.low_pressure_pa, state.eev_opening)
         hot_gas_flow = hot_gas.mass_flow(
@@ -1706,6 +3154,8 @@ class SimulationEngine:
                 )
             ),
             load_power_w=load_power,
+            load_to_coolant_heat_w=load_to_coolant,
+            coolant_to_evaporator_heat_w=coolant_to_evaporator,
             evaporator_heat_w=evaporator_heat,
             condenser_refrigerant_heat_w=condenser_refrigerant_heat,
             condenser_air_heat_w=condenser_air_heat,
@@ -1750,9 +3200,18 @@ class SimulationEngine:
         if not np.all(np.isfinite(zone_heats)):
             raise FloatingPointError("evaporator zone heat is not finite")
         total_heat_w = float(zone_heats.sum())
-        if total_heat_w <= 0.0 or cycle_capacity_w <= 0.0:
+        if total_heat_w <= 0.0:
             return float(zone_heats[0]), float(zone_heats[1])
-        positive_limit_w = min(cycle_capacity_w, configured_capacity_w)
+        # A stopped compressor still leaves refrigerant inventory in thermal
+        # contact with the evaporator, so positive heat transfer must not be
+        # forced to zero.  It must, however, remain inside the configured
+        # exchanger/cycle envelope; otherwise a warm start can create a
+        # nonphysical tens-of-kilowatts pulse before the compressor starts.
+        positive_limit_w = (
+            min(cycle_capacity_w, configured_capacity_w)
+            if cycle_capacity_w > 0.0
+            else configured_capacity_w
+        )
         if not isfinite(positive_limit_w) or positive_limit_w < 0.0:
             raise FloatingPointError("evaporator capacity limit is invalid")
         if total_heat_w <= positive_limit_w:
@@ -1777,15 +3236,9 @@ class SimulationEngine:
         initial: np.ndarray,
         config: SimulationConfig,
         requested_output_times: list[float] | tuple[float, ...] = (),
-    ) -> tuple[
-        np.ndarray,
-        tuple[str, ...],
-        bool,
-        int,
-        float,
-        float,
-        tuple[tuple[float, np.ndarray, float, float], ...],
-    ]:
+        *,
+        detect_safety_events: bool = False,
+    ) -> _IntegrationOutcome:
         last_rhs_time_s = start
 
         def rhs(time_s: float, augmented: np.ndarray) -> np.ndarray:
@@ -1813,6 +3266,55 @@ class SimulationEngine:
 
         augmented_initial = np.concatenate((initial, [0.0, 0.0]))
 
+        solver_events: tuple[Callable[[float, np.ndarray], float], ...] = ()
+        safety_event_codes = (
+            "high_pressure_trip",
+            "low_pressure_trip",
+            "freeze_trip",
+        )
+        if detect_safety_events:
+            high_pressure_index = 9
+            low_pressure_index = 8
+            evaporator_wall_two_phase_index = 2
+            evaporator_wall_superheat_index = 3
+
+            def high_pressure_event(_time_s: float, augmented: np.ndarray) -> float:
+                return float(
+                    augmented[high_pressure_index]
+                    - config.refrigerant.high_pressure_trip_pa
+                )
+
+            def low_pressure_event(_time_s: float, augmented: np.ndarray) -> float:
+                return float(
+                    augmented[low_pressure_index]
+                    - config.refrigerant.low_pressure_trip_pa
+                )
+
+            def freeze_event(_time_s: float, augmented: np.ndarray) -> float:
+                return float(
+                    min(
+                        augmented[evaporator_wall_two_phase_index],
+                        augmented[evaporator_wall_superheat_index],
+                    )
+                    - config.coolant.freeze_point_k
+                )
+
+            # These are zero-delay, non-bypassable boundaries.  A root must
+            # return control to the hybrid state machine at the physical event
+            # time instead of waiting for the next sampled controller update.
+            for event, direction in (
+                (high_pressure_event, 1.0),
+                (low_pressure_event, -1.0),
+                (freeze_event, -1.0),
+            ):
+                setattr(event, "terminal", True)
+                setattr(event, "direction", direction)
+            solver_events = (
+                high_pressure_event,
+                low_pressure_event,
+                freeze_event,
+            )
+
         if solve_ivp is None:
             raise _IntegrationFailure(
                 ("solve_ivp is unavailable; no configured solver can be attempted",),
@@ -1839,15 +3341,20 @@ class SimulationEngine:
                 )
                 evaluation_times = sorted({*requested, float(end)})
                 try:
+                    solve_kwargs = {
+                        "method": method,
+                        "rtol": config.solver.rtol,
+                        "atol": config.solver.atol,
+                        "max_step": config.solver.max_step_s,
+                        "t_eval": np.asarray(evaluation_times, dtype=float),
+                    }
+                    if solver_events:
+                        solve_kwargs["events"] = solver_events
                     solution = solve_ivp(
                         rhs,
                         (start, end),
                         augmented_initial,
-                        method=method,
-                        rtol=config.solver.rtol,
-                        atol=config.solver.atol,
-                        max_step=config.solver.max_step_s,
-                        t_eval=np.asarray(evaluation_times, dtype=float),
+                        **solve_kwargs,
                     )
                 except Exception as exc:
                     errors.append(f"{method}: {exc}")
@@ -1863,6 +3370,117 @@ class SimulationEngine:
                     getattr(solution, "y", ()),
                     dtype=float,
                 )
+                # SciPy represents an event before the first requested t_eval
+                # point as ``t=[]`` and ``y=[]`` rather than a (n_state, 0)
+                # matrix.  Normalize that valid empty prefix before structural
+                # validation; the exact augmented root remains in y_events.
+                if solution_times.size == 0 and solution_states.size == 0:
+                    solution_states = np.empty(
+                        (augmented_initial.size, 0), dtype=float
+                    )
+                safety_hit: tuple[float, str, np.ndarray] | None = None
+                if solver_events:
+                    t_events = getattr(solution, "t_events", None)
+                    y_events = getattr(solution, "y_events", None)
+                    if t_events is not None and y_events is not None:
+                        candidates: list[tuple[float, str, np.ndarray]] = []
+                        for event_index, event_code in enumerate(safety_event_codes):
+                            if event_index >= len(t_events) or event_index >= len(y_events):
+                                continue
+                            event_times = np.asarray(t_events[event_index], dtype=float)
+                            event_states = np.asarray(y_events[event_index], dtype=float)
+                            if not event_times.size:
+                                continue
+                            if (
+                                event_times.ndim != 1
+                                or event_states.ndim != 2
+                                or event_states.shape[0] != event_times.size
+                                or event_states.shape[1] != augmented_initial.size
+                            ):
+                                continue
+                            for event_position, event_time_s in enumerate(event_times):
+                                if (
+                                    isfinite(float(event_time_s))
+                                    and start - 1.0e-10 <= event_time_s <= end + 1.0e-10
+                                ):
+                                    candidates.append(
+                                        (
+                                            float(event_time_s),
+                                            event_code,
+                                            np.asarray(
+                                                event_states[event_position], dtype=float
+                                            ),
+                                        )
+                                    )
+                        if candidates:
+                            safety_hit = min(candidates, key=lambda item: item[0])
+
+                if safety_hit is not None:
+                    reached_time_s, safety_event_code, event_state = safety_hit
+                    expected_times = np.asarray(
+                        [
+                            value
+                            for value in evaluation_times
+                            if value <= reached_time_s + max(
+                                1.0e-10,
+                                1.0e-9 * max(abs(reached_time_s), 1.0),
+                            )
+                        ],
+                        dtype=float,
+                    )
+                    finite_event_solution = bool(
+                        solution.success
+                        and np.all(np.isfinite(event_state))
+                        and solution_states.ndim == 2
+                        and solution_states.shape[0] == augmented_initial.size
+                        and solution_states.shape[1] == solution_times.size
+                        and solution_times.size == expected_times.size
+                        and np.all(np.isfinite(solution_states))
+                        and np.allclose(
+                            solution_times,
+                            expected_times,
+                            rtol=0.0,
+                            atol=max(
+                                1.0e-10,
+                                1.0e-9 * max(abs(reached_time_s), 1.0),
+                            ),
+                        )
+                    )
+                    if finite_event_solution:
+                        point_by_time = {
+                            round(float(time_s), 12): solution_states[:, index]
+                            for index, time_s in enumerate(solution_times)
+                        }
+                        saved_points: list[
+                            tuple[float, np.ndarray, float, float]
+                        ] = []
+                        for requested_time_s in requested:
+                            # The exact safety root is emitted below only after
+                            # the discrete protection command has been committed.
+                            if requested_time_s >= reached_time_s - 1.0e-10:
+                                continue
+                            point = point_by_time.get(round(requested_time_s, 12))
+                            if point is None:
+                                continue
+                            saved_points.append(
+                                (
+                                    requested_time_s,
+                                    np.asarray(point[:-2], dtype=float),
+                                    float(point[-2]),
+                                    float(point[-1]),
+                                )
+                            )
+                        return _IntegrationOutcome(
+                            values=np.asarray(event_state[:-2], dtype=float),
+                            attempted_methods=tuple(attempted_methods),
+                            fallback_used=attempt > 0,
+                            function_evaluations=total_evaluations,
+                            boundary_energy_j=float(event_state[-2]),
+                            refrigerant_energy_j=float(event_state[-1]),
+                            saved_points=tuple(saved_points),
+                            reached_time_s=reached_time_s,
+                            safety_event_code=safety_event_code,
+                        )
                 terminal_reached = bool(
                     solution_times.ndim == 1
                     and solution_times.size
@@ -1903,14 +3521,15 @@ class SimulationEngine:
                                 float(point[-1]),
                             )
                         )
-                    return (
-                        final[:-2],
-                        tuple(attempted_methods),
-                        attempt > 0,
-                        total_evaluations,
-                        float(final[-2]),
-                        float(final[-1]),
-                        tuple(saved_points),
+                    return _IntegrationOutcome(
+                        values=np.asarray(final[:-2], dtype=float),
+                        attempted_methods=tuple(attempted_methods),
+                        fallback_used=attempt > 0,
+                        function_evaluations=total_evaluations,
+                        boundary_energy_j=float(final[-2]),
+                        refrigerant_energy_j=float(final[-1]),
+                        saved_points=tuple(saved_points),
+                        reached_time_s=float(end),
                     )
                 reasons: list[str] = []
                 if not solution.success:
@@ -1983,7 +3602,10 @@ class SimulationEngine:
             low_pressure_upper,
         )
         evaporator_fraction = min(max(state.evaporator_two_phase_fraction, 1.0e-4), 0.9999)
-        condenser_superheat = min(max(state.condenser_superheat_fraction, 1.0e-4), 0.90)
+        condenser_superheat = min(
+            max(state.condenser_superheat_fraction, 1.0e-4),
+            0.9997,
+        )
         condenser_two_phase = min(
             max(state.condenser_two_phase_fraction, 1.0e-4),
             0.9998 - condenser_superheat,
@@ -2101,6 +3723,7 @@ class SimulationEngine:
                 )
 
             scaled = scaled_from(state)
+            projection_origin = scaled.copy()
             low_min = _MINIMUM_LOW_PRESSURE_PA
             high_max = (
                 _runtime_high_pressure_ceiling_pa(config)
@@ -2148,6 +3771,106 @@ class SimulationEngine:
                     }
                 )
 
+            def candidate_is_feasible(
+                vector: np.ndarray,
+                *,
+                conservation_tolerance: float = 1.0e-8,
+            ) -> bool:
+                if (
+                    vector.shape != projection_origin.shape
+                    or not np.all(np.isfinite(vector))
+                ):
+                    return False
+                try:
+                    conservation = residual(vector)
+                except (ValueError, PropertyError):
+                    return False
+                return bool(
+                    np.all(np.isfinite(conservation))
+                    and float(np.max(np.abs(conservation)))
+                    < conservation_tolerance
+                    and vector[1] >= vector[0] * 1.001 - 1.0e-10
+                    and vector[4] + vector[5] <= 0.9998 + 1.0e-10
+                )
+
+            def minimum_distance_candidate(candidate: np.ndarray) -> np.ndarray:
+                """Select the nearest conservative branch in scaled state space.
+
+                Mass and energy provide only two equations for seven moving-
+                boundary states.  A residual-only least-squares solve can
+                therefore converge to a remote point on the five-dimensional
+                conservation manifold.  Use its feasible result only as a warm
+                start for the actual projection: minimum scaled displacement
+                from the unprojected state subject to exact conservation and
+                topology constraints.  If the constrained optimizer cannot
+                prove a non-worse feasible result, retain the established
+                conservative branch so projection never becomes less robust.
+                """
+
+                baseline = np.asarray(candidate, dtype=float).copy()
+                if minimize is None or not candidate_is_feasible(baseline):
+                    return baseline
+                baseline_distance = float(
+                    np.linalg.norm(baseline - projection_origin)
+                )
+                if baseline_distance <= 1.0e-14:
+                    return baseline
+
+                constraints = (
+                    {"type": "eq", "fun": residual},
+                    {
+                        "type": "ineq",
+                        "fun": lambda vector: float(
+                            vector[1] - 1.001 * vector[0]
+                        ),
+                    },
+                    {
+                        "type": "ineq",
+                        "fun": lambda vector: float(
+                            0.9998 - vector[4] - vector[5]
+                        ),
+                    },
+                )
+                try:
+                    solution = minimize(
+                        lambda vector: 0.5
+                        * float(
+                            np.dot(
+                                vector - projection_origin,
+                                vector - projection_origin,
+                            )
+                        ),
+                        baseline,
+                        jac=lambda vector: np.asarray(
+                            vector - projection_origin,
+                            dtype=float,
+                        ),
+                        method="SLSQP",
+                        bounds=tuple(zip(lower, upper)),
+                        constraints=constraints,
+                        options={"ftol": 1.0e-14, "maxiter": 300},
+                    )
+                    refined = np.asarray(solution.x, dtype=float)
+                    optimizer_succeeded = bool(solution.success)
+                except Exception:
+                    # This is a best-effort tie-breaker.  Any optimizer or
+                    # property-backend failure must preserve the already
+                    # verified conservative branch rather than fail the run.
+                    return baseline
+
+                refined_distance = float(
+                    np.linalg.norm(refined - projection_origin)
+                )
+                distance_tolerance = max(1.0e-12, 1.0e-9 * baseline_distance)
+                if (
+                    not optimizer_succeeded
+                    or not candidate_is_feasible(refined)
+                    or not isfinite(refined_distance)
+                    or refined_distance > baseline_distance + distance_tolerance
+                ):
+                    return baseline
+                return refined
+
             if least_squares is not None:
                 high_max_scaled = high_max / 1.0e6
 
@@ -2176,11 +3899,36 @@ class SimulationEngine:
                         high_max_scaled,
                         0.9999,
                         config.refrigerant.maximum_evaporator_superheat_k / 10.0,
-                        0.90,
+                        0.9997,
                         0.9997,
                         config.refrigerant.maximum_condenser_subcool_k / 10.0,
                     ]
                 )
+                current_conservation = residual(scaled)
+                # The independent-superheat EEV model can repeatedly touch a
+                # moving-zone boundary during startup.  In that mode a full
+                # seven-variable reprojection is both underdetermined and much
+                # more expensive than the integration, so accept a residual
+                # that is still an order of magnitude tighter than the public
+                # conservation limit.  Legacy/fixed-EEV configurations do not
+                # need that relaxation and retain the stricter charge
+                # continuity expected by their regression contract.
+                projection_skip_tolerance = (
+                    1.0e-5 if config.controller.eev_superheat.enabled else 5.0e-9
+                )
+                if (
+                    float(np.max(np.abs(current_conservation)))
+                    < projection_skip_tolerance
+                    and scaled[1] >= scaled[0] * 1.001 - 1.0e-10
+                    and scaled[4] + scaled[5] <= 0.9998 + 1.0e-10
+                ):
+                    # The integration itself already conserves charge and
+                    # refrigerant energy.  Avoid an underdetermined nonlinear
+                    # reprojection when the state is inside a much tighter
+                    # envelope than the published diagnostics require; near a
+                    # disappearing zone that solve can otherwise dominate run
+                    # time and select a different but unnecessary branch.
+                    return state
                 # Preserve the established projection branch for ordinary
                 # operating points.  A previous-state seed is valuable for
                 # unusually high inventories, but trying it before the
@@ -2209,7 +3957,7 @@ class SimulationEngine:
                         and candidate[1] >= candidate[0] * 1.001 - 1.0e-10
                         and candidate[4] + candidate[5] <= 0.9998 + 1.0e-10
                     ):
-                        return projected_state(candidate)
+                        return projected_state(minimum_distance_candidate(candidate))
                     candidate_norm = float(np.linalg.norm(conservation))
                     if candidate_norm < best_norm:
                         scaled = candidate
@@ -2218,7 +3966,7 @@ class SimulationEngine:
             for _ in range(25):
                 base_residual = residual(scaled)
                 if float(np.max(np.abs(base_residual))) < 1.0e-9:
-                    return projected_state(scaled)
+                    return projected_state(minimum_distance_candidate(scaled))
                 jacobian_columns = []
                 for index in range(7):
                     step = max(abs(scaled[index]) * 1.0e-5, 1.0e-6)
@@ -2246,7 +3994,7 @@ class SimulationEngine:
                         max(candidate[3], 0.01),
                         config.refrigerant.maximum_evaporator_superheat_k / 10.0,
                     )
-                    candidate[4] = min(max(candidate[4], 1.0e-4), 0.90)
+                    candidate[4] = min(max(candidate[4], 1.0e-4), 0.9997)
                     candidate[5] = min(
                         max(candidate[5], 1.0e-4),
                         0.9998 - candidate[4],
@@ -2287,7 +4035,7 @@ class SimulationEngine:
                         and candidate[1] >= candidate[0] * 1.001 - 1.0e-10
                         and candidate[4] + candidate[5] <= 0.9998 + 1.0e-10
                     ):
-                        return projected_state(candidate)
+                        return projected_state(minimum_distance_candidate(candidate))
                     if float(np.linalg.norm(conservation)) < float(
                         np.linalg.norm(residual(scaled))
                     ):
@@ -2447,6 +4195,22 @@ class SimulationEngine:
             and -1.0e-9 <= raw_eev_outlet_quality <= 1.0 + 1.0e-9
             else float("nan")
         )
+        calculated_superheat_k, calculated_subcool_k = (
+            _signed_cycle_temperature_differences_k(
+                suction_temperature_k=(
+                    physics.compressor_suction_state.temperature_k
+                ),
+                evaporating_dew_temperature_k=(
+                    physics.evaporating_saturation_temperature_k
+                ),
+                condenser_outlet_temperature_k=(
+                    physics.condenser_outlet_state.temperature_k
+                ),
+                condensing_bubble_temperature_k=(
+                    physics.condensing_saturation_temperature_k
+                ),
+            )
+        )
 
         def state_columns(prefix: str, thermo: ThermoState) -> dict[str, float]:
             return {
@@ -2513,21 +4277,98 @@ class SimulationEngine:
             "evaporator_two_phase_fraction": state.evaporator_two_phase_fraction,
             "condenser_superheat_fraction": state.condenser_superheat_fraction,
             "condenser_two_phase_fraction": state.condenser_two_phase_fraction,
-            "superheat_k": state.evaporator_superheat_k,
-            "subcool_k": state.condenser_subcool_k,
+            # Public values are signed differences reconstructed from the
+            # actual cycle points.  Keep the reduced moving-boundary states
+            # separately because their positive bounds are numerical/topology
+            # constraints, not measurements.
+            "superheat_k": calculated_superheat_k,
+            "subcool_k": calculated_subcool_k,
+            "calculated_superheat_k": calculated_superheat_k,
+            "calculated_subcool_k": calculated_subcool_k,
+            "model_evaporator_superheat_k": state.evaporator_superheat_k,
+            "model_condenser_subcool_k": state.condenser_subcool_k,
             "eev_opening": state.eev_opening,
+            "eev_target_opening": command.actuators.eev_target,
+            "eev_superheat_control_enabled": (
+                config.controller.eev_superheat.enabled
+            ),
+            "eev_superheat_setpoint_k": (
+                config.controller.eev_superheat.setpoint_k
+            ),
+            "eev_low_superheat_close_k": (
+                config.controller.eev_superheat.low_superheat_close_k
+            ),
+            "eev_low_superheat_reopen_k": (
+                config.controller.eev_superheat.low_superheat_reopen_k
+            ),
+            "eev_superheat_error_k": command.eev_superheat_error_k,
+            "eev_superheat_pid_output": command.eev_superheat_pid_output,
+            "eev_superheat_pid_integral_term": (
+                command.eev_superheat_integral_term
+            ),
+            "eev_superheat_integral_held": (
+                command.eev_superheat_integral_held
+            ),
+            "eev_low_superheat_override_active": (
+                command.eev_low_superheat_override_active
+            ),
+            "eev_control_mode": command.eev_control_mode,
             "hot_gas_opening": state.hot_gas_opening,
             "heater_output_w": state.heater_output_w,
             "compressor_speed_fraction": state.compressor_speed_fraction,
+            "compressor_speed_target_fraction": (
+                command.actuators.compressor_speed_target
+                if command.compressor_running
+                else 0.0
+            ),
             "compressor_running": command.compressor_running,
             "compressor_request": command.actuators.compressor_request,
             "compressor_request_blocked": command.compressor_request_blocked,
             "compressor_lockout_remaining_s": command.compressor_lockout_remaining_s,
             "pid_output": command.pid_output,
             "load_power_w": physics.load_power_w,
+            "load_to_coolant_heat_w": physics.load_to_coolant_heat_w,
+            "coolant_to_evaporator_heat_w": (
+                physics.coolant_to_evaporator_heat_w
+            ),
             "compressor_power_w": physics.compressor_power_w,
+            "compressor_refrigerant_power_w": (
+                physics.compressor_refrigerant_power_w
+            ),
             "evaporator_heat_w": physics.evaporator_heat_w,
+            "condenser_refrigerant_heat_w": (
+                physics.condenser_refrigerant_heat_w
+            ),
             "condenser_air_heat_w": physics.condenser_air_heat_w,
+            "ambient_tank_heat_w": physics.ambient_tank_heat_w,
+            "load_storage_power_w": (
+                physics.load_power_w - physics.load_to_coolant_heat_w
+            ),
+            "tank_storage_power_w": (
+                physics.load_to_coolant_heat_w
+                - physics.coolant_to_evaporator_heat_w
+                + state.heater_output_w
+                + physics.ambient_tank_heat_w
+            ),
+            "evaporator_wall_storage_power_w": (
+                physics.coolant_to_evaporator_heat_w
+                - physics.evaporator_heat_w
+            ),
+            "refrigerant_storage_power_w": (
+                physics.evaporator_heat_w
+                + physics.compressor_refrigerant_power_w
+                - physics.condenser_refrigerant_heat_w
+            ),
+            "condenser_wall_storage_power_w": (
+                physics.condenser_refrigerant_heat_w
+                - physics.condenser_air_heat_w
+            ),
+            "cold_side_storage_power_w": (
+                physics.load_power_w
+                + state.heater_output_w
+                + physics.ambient_tank_heat_w
+                - physics.evaporator_heat_w
+            ),
             "refrigerant_mass_kg": mass,
             "mass_drift_fraction": (mass - initial_mass) / initial_mass,
             "mass_balance_residual_kg_s": physics.mass_balance_residual_kg_s,
@@ -2573,6 +4414,12 @@ class SimulationEngine:
             ),
             "pressure_equalization_mass_flow_kg_s": (
                 physics.pressure_equalization_mass_flow_kg_s
+            ),
+            "refrigerant_inventory_mass_rate_kg_s": (
+                physics.eev_refrigerant_mass_flow_kg_s
+                + physics.hot_gas_bypass_mass_flow_kg_s
+                + physics.pressure_equalization_mass_flow_kg_s
+                - physics.compressor_refrigerant_mass_flow_kg_s
             ),
             "evaporating_saturation_temperature_k": (
                 physics.evaporating_saturation_temperature_k

@@ -73,7 +73,8 @@ class ComponentTests(unittest.TestCase):
         self.assertAlmostEqual(point.flow_m3_s * 60_000.0, 10.0, delta=0.1)
 
     def test_compressor_returns_positive_flow_and_power(self) -> None:
-        compressor = CompressorModel(default_config().compressor)
+        config = default_config().compressor
+        compressor = CompressorModel(config)
 
         result = compressor.evaluate(
             suction_pressure_pa=300_000.0,
@@ -83,7 +84,12 @@ class ComponentTests(unittest.TestCase):
             properties=FakeRefrigerantBackend(),
         )
 
-        expected_flow = 28.0e-6 * 50.0 * 0.76 * 10.0
+        expected_flow = (
+            config.displacement_m3_rev
+            * config.speed_rev_s
+            * config.volumetric_efficiency
+            * 10.0
+        )
         self.assertAlmostEqual(result.mass_flow_kg_s, expected_flow)
         self.assertGreater(result.power_w, 0.0)
         self.assertGreater(result.discharge.enthalpy_j_kg, result.suction.enthalpy_j_kg)

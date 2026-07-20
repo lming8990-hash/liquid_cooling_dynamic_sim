@@ -63,13 +63,19 @@ class DisplayUnitsTests(unittest.TestCase):
                 "IAE/(K·s)": [600.0],
                 "最小冻结裕量/K": [np.nan],
                 "最高高压/bar": [1.0],
+                "压缩机冷媒流量增量/(kg/s)": [0.02],
             }
         )
         original = source.copy(deep=True)
 
         displayed = display_comparison_table(
             source,
-            DisplayUnits(temperature="°F", pressure="psi(a)", time="min"),
+            DisplayUnits(
+                temperature="°F",
+                pressure="psi(a)",
+                time="min",
+                mass_flow="kg/h",
+            ),
         )
 
         self.assertEqual(
@@ -81,12 +87,17 @@ class DisplayUnitsTests(unittest.TestCase):
                 "IAE/(Δ°F·min)",
                 "最小冻结裕量/Δ°F",
                 "最高高压/psi(a)",
+                "压缩机冷媒流量增量/(kg·h⁻¹)",
             ],
         )
         self.assertAlmostEqual(displayed["末次记录/min"].iloc[0], 2.0)
         self.assertAlmostEqual(displayed["峰值温差/Δ°F"].iloc[0], 18.0)
         self.assertAlmostEqual(displayed["IAE/(Δ°F·min)"].iloc[0], 18.0)
         self.assertTrue(pd.isna(displayed["最小冻结裕量/Δ°F"].iloc[0]))
+        self.assertAlmostEqual(
+            displayed["压缩机冷媒流量增量/(kg·h⁻¹)"].iloc[0],
+            72.0,
+        )
         pd.testing.assert_frame_equal(source, original)
 
 

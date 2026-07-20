@@ -2,16 +2,17 @@
   "schema_version": 1,
   "refrigerant": {
     "name": "R410A",
-    "charge_kg": 1.5,
+    "charge_kg": 1.4,
     "low_line_volume_m3": 0.001,
     "high_line_volume_m3": 0.0004,
     "low_pressure_trip_pa": 250000.0,
     "high_pressure_trip_pa": 4200000.0,
     "equalization_conductance_kg_s_pa": 2e-9,
     "running_initial_low_pressure_pa": 1000000.0,
-    "running_initial_high_pressure_pa": 2600000.0,
+    "running_initial_high_pressure_pa": 3400000.0,
     "maximum_evaporator_superheat_k": 150.0,
-    "maximum_condenser_subcool_k": 100.0,
+    "maximum_condenser_subcool_k": 20.0,
+    "minimum_condenser_outlet_approach_k": 0.5,
     "property_temperature_margin_k": 0.5
   },
   "coolant": {
@@ -47,7 +48,7 @@
     "ua_single_phase_w_k": 360.0,
     "ua_two_phase_w_k": 1050.0,
     "flow_exponent": 0.8,
-    "external_flow_ratio": 1.0,
+    "external_flow_ratio": 0.1,
     "minimum_zone_fraction": 0.0001
   },
   "condenser": {
@@ -56,7 +57,7 @@
     "ua_single_phase_w_k": 630.0,
     "ua_two_phase_w_k": 1350.0,
     "flow_exponent": 0.8,
-    "external_flow_ratio": 1.0,
+    "external_flow_ratio": 0.15,
     "minimum_zone_fraction": 0.0001
   },
   "compressor": {
@@ -66,19 +67,20 @@
     "isentropic_efficiency": 0.68,
     "mechanical_efficiency": 0.92,
     "speed_ramp_s": 8.0,
+    "minimum_speed_fraction": 0.15,
     "maximum_evaporator_capacity_multiplier": 1.5
   },
   "valves": {
-    "eev_flow_coefficient": 8e-7,
+    "eev_flow_coefficient": 1.2e-6,
     "hot_gas_flow_coefficient": 4e-8,
     "leakage_fraction": 0.002,
     "actuator_time_constant_s": 4.0,
     "maximum_rate_per_s": 0.12
   },
   "controller": {
-    "kp_per_k": 0.28,
-    "ki_per_k_s": 0.0035,
-    "kd_s_per_k": 1.5,
+    "kp_per_k": 3.0,
+    "ki_per_k_s": 0.05,
+    "kd_s_per_k": 0.2,
     "derivative_filter_s": 8.0,
     "deadband_k": 0.1,
     "compressor_start_error_k": 0.35,
@@ -86,7 +88,21 @@
     "min_on_s": 180.0,
     "min_off_s": 300.0,
     "control_period_s": 1.0,
-    "heater_max_w": 1200.0
+    "heater_max_w": 1200.0,
+    "eev_superheat": {
+      "enabled": true,
+      "setpoint_k": 5.0,
+      "kp_per_k": 0.06,
+      "ki_per_k_s": 0.002,
+      "kd_s_per_k": 0.0,
+      "derivative_filter_s": 5.0,
+      "low_superheat_close_k": 2.0,
+      "low_superheat_reopen_k": 4.0,
+      "minimum_opening": 0.02,
+      "maximum_opening": 1.0,
+      "startup_opening": 0.2,
+      "startup_hold_s": 5.0
+    }
   },
   "protection": {
     "enabled": true,
@@ -101,8 +117,8 @@
   "solver": {
     "duration_s": 180.0,
     "output_period_s": 2.0,
-    "rtol": 1e-7,
-    "atol": 1e-9,
+    "rtol": 1e-5,
+    "atol": 1e-7,
     "max_step_s": 2.0,
     "method": "BDF",
     "retry_method": "Radau"

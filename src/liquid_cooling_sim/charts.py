@@ -59,6 +59,17 @@ CYCLE_POINT_PARAMETER_LABELS = {
     "density": "密度",
 }
 
+LOAD_STEP_RESPONSE_REQUIRED_COLUMNS = (
+    "time_s",
+    "load_power_w",
+    "evaporator_heat_w",
+    "pid_output",
+    "eev_opening",
+    "compressor_speed_fraction",
+    "compressor_refrigerant_mass_flow_kg_s",
+    "eev_refrigerant_mass_flow_kg_s",
+)
+
 _CYCLE_COMPONENT_BY_KEY = dict(
     zip(CYCLE_POINT_COMPONENT_LABELS, CYCLE_POINT_COMPONENTS, strict=True)
 )
@@ -638,6 +649,14 @@ def has_cycle_point_data(frame: pd.DataFrame) -> bool:
     )
 
 
+def has_load_step_response_data(frame: pd.DataFrame) -> bool:
+    """Return whether a result can render the closed-loop step evidence chart."""
+
+    return not frame.empty and all(
+        column in frame.columns for column in LOAD_STEP_RESPONSE_REQUIRED_COLUMNS
+    )
+
+
 def _cycle_point_property_spec(
     parameter: str,
     units: DisplayUnits,
@@ -805,6 +824,15 @@ def cycle_point_detail_figure(
         elif component == "condenser":
             temperature_differences = (
                 ("subcool_k", "冷凝器出口过冷度", _COLORS["light_blue"]),
+            )
+        if (
+            (view == "whole_system" or component == "evaporator")
+            and "eev_superheat_setpoint_k" in frame
+        ):
+            temperature_differences += (
+                ("eev_superheat_setpoint_k", "EEV 过热度设定", _COLORS["purple"]),
+                ("eev_low_superheat_close_k", "低过热关阀线", _COLORS["red"]),
+                ("eev_low_superheat_reopen_k", "低过热恢复线", _COLORS["green"]),
             )
 
     required_columns = (
@@ -1118,4 +1146,163 @@ def refrigerant_flow_quality_figure(
         secondary_y=True,
     )
     _compact_layout(figure, right_margin=78)
+    return figure
+
+
+def load_step_response_figure(
+    frame: pd.DataFrame,
+    units: DisplayUnits | None = None,
+    event_time_s: float | None = None,
+) -> go.Figure:
+    """Show response direction plus the heat-storage evidence for true settling."""
+
+    _validate_cloud_frame(
+        frame,
+        required_columns=LOAD_STEP_RESPONSE_REQUIRED_COLUMNS,
+        chart_name="负载阶跃响应证据图",
+    )
+    units = _display_units(units)
+    time = units.time_from_s(frame["time_s"])
+    heat_path_columns = {
+        "load_to_coolant_heat_w",
+        "coolant_to_evaporator_heat_w",
+        "load_storage_power_w",
+        "cold_side_storage_power_w",
+    }
+    has_heat_path = heat_path_columns.issubset(frame.columns)
+    row_count = 4 if has_heat_path else 3
+    titles = ["热负载与制冷能力", "PID 与执行器", "冷媒质量流量"]
+    if has_heat_path:
+        titles.append("热量去向与储热功率")
+    figure = make_subplots(
+        rows=row_count,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.06,
+        subplot_titles=tuple(titles),
+    )
+
+    def add_trace(row: int, y, name: str, color: str, *, dash: str = "solid") -> None:
+        figure.add_trace(
+            go.Scatter(
+                x=time,
+                y=y,
+                name=name,
+                mode="lines",
+                line={"color": color, "width": 2, "dash": dash},
+                connectgaps=False,
+            ),
+            row=row,
+            col=1,
+        )
+
+    add_trace(1, frame["load_power_w"] / 1000.0, "热负载", _COLORS["orange"])
+    add_trace(1, frame["evaporator_heat_w"] / 1000.0, "蒸发器制冷能力", _COLORS["blue"])
+    add_trace(2, frame["pid_output"] * 100.0, "PID 制冷需求", _COLORS["purple"])
+    add_trace(2, frame["eev_opening"] * 100.0, "EEV 实际开度", _COLORS["light_blue"])
+    if "eev_target_opening" in frame:
+        add_trace(
+            2,
+            frame["eev_target_opening"] * 100.0,
+            "EEV 过热度目标开度",
+            _COLORS["green"],
+            dash="dot",
+        )
+    add_trace(
+        2,
+        frame["compressor_speed_fraction"] * 100.0,
+        "压缩机实际转速比例",
+        _COLORS["pink"],
+    )
+    if "compressor_speed_target_fraction" in frame:
+        add_trace(
+            2,
+            frame["compressor_speed_target_fraction"] * 100.0,
+            "压缩机目标转速比例",
+            _COLORS["red"],
+            dash="dot",
+        )
+    add_trace(
+        3,
+        units.mass_flow_from_kg_s(
+            frame["compressor_refrigerant_mass_flow_kg_s"]
+        ),
+        "压缩机冷媒流量",
+        _COLORS["blue"],
+    )
+    add_trace(
+        3,
+        units.mass_flow_from_kg_s(frame["eev_refrigerant_mass_flow_kg_s"]),
+        "EEV 冷媒流量",
+        _COLORS["red"],
+    )
+    if has_heat_path:
+        add_trace(
+            4,
+            frame["load_to_coolant_heat_w"] / 1000.0,
+            "负载→冷却液",
+            _COLORS["orange"],
+        )
+        add_trace(
+            4,
+            frame["coolant_to_evaporator_heat_w"] / 1000.0,
+            "冷却液→蒸发器",
+            _COLORS["blue"],
+        )
+        add_trace(
+            4,
+            frame["load_storage_power_w"] / 1000.0,
+            "负载实体储热",
+            _COLORS["red"],
+            dash="dot",
+        )
+        add_trace(
+            4,
+            frame["cold_side_storage_power_w"] / 1000.0,
+            "冷侧总储热",
+            _COLORS["purple"],
+            dash="dot",
+        )
+    if event_time_s is not None and np.isfinite(float(event_time_s)):
+        event_x = float(units.time_from_s(event_time_s))
+        figure.add_vline(
+            x=event_x,
+            line_dash="dash",
+            line_color="#57606a",
+            line_width=1.5,
+        )
+        figure.add_annotation(
+            x=event_x,
+            y=1.0,
+            xref="x",
+            yref="paper",
+            text="负载阶跃",
+            showarrow=False,
+            xanchor="left",
+            yanchor="bottom",
+            font={"color": "#57606a"},
+        )
+    figure.update_yaxes(title_text="功率 / kW", row=1, col=1)
+    figure.update_yaxes(title_text="需求或比例 / %", range=[0.0, 105.0], row=2, col=1)
+    figure.update_yaxes(
+        title_text=f"冷媒质量流量 / {units.mass_flow_axis_label}",
+        row=3,
+        col=1,
+    )
+    if has_heat_path:
+        figure.update_yaxes(title_text="功率 / kW", row=4, col=1)
+    figure.update_xaxes(
+        title_text=f"时间 / {units.time}",
+        row=row_count,
+        col=1,
+    )
+    figure.update_layout(
+        title="负载阶跃闭环响应证据",
+        template="plotly_white",
+        height=900 if has_heat_path else 720,
+        margin={"l": 78, "r": 30, "t": 100, "b": 60},
+        hovermode="x unified",
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.08, "x": 0.0},
+        hoverlabel={"namelength": -1},
+    )
     return figure

@@ -20,9 +20,9 @@ SCENARIO_NAMES: dict[ScenarioId, str] = {
 }
 
 PRECISION_PROFILES: dict[str, tuple[float, float, float]] = {
-    "快速": (1.0e-5, 1.0e-7, 5.0),
-    "标准": (1.0e-7, 1.0e-9, 2.0),
-    "高精度": (1.0e-8, 1.0e-10, 1.0),
+    "快速": (3.0e-5, 3.0e-7, 5.0),
+    "标准": (1.0e-5, 1.0e-7, 2.0),
+    "高精度": (3.0e-7, 3.0e-9, 1.0),
 }
 CUSTOM_PRECISION_OPTION = "自定义（保留当前值）"
 COOLANT_METADATA_KEYS = (
@@ -81,16 +81,53 @@ def _engineering_config_fields(
         ("高压保护阈值", config.refrigerant.high_pressure_trip_pa / 100_000.0, "bar(a)"),
         ("运行低压锚点", config.refrigerant.running_initial_low_pressure_pa / 100_000.0, "bar(a)"),
         ("运行高压锚点", config.refrigerant.running_initial_high_pressure_pa / 100_000.0, "bar(a)"),
+        ("冷凝器最大过冷度", config.refrigerant.maximum_condenser_subcool_k, "℃"),
+        (
+            "冷凝器出口最低环境温差",
+            config.refrigerant.minimum_condenser_outlet_approach_k,
+            "℃",
+        ),
         ("EEV 等效流量系数", config.valves.eev_flow_coefficient * 1.0e6, "10⁻⁶ m²"),
         ("EEV 泄漏比例", config.valves.leakage_fraction * 100.0, "%"),
         ("阀执行器时间常数", config.valves.actuator_time_constant_s, "s"),
         ("阀最大开度变化率", config.valves.maximum_rate_per_s * 100.0, "%·s⁻¹"),
+        ("独立 EEV 过热度控制", config.controller.eev_superheat.enabled, ""),
+        ("EEV 过热度设定", config.controller.eev_superheat.setpoint_k, "℃"),
+        ("EEV 过热度 Kp", config.controller.eev_superheat.kp_per_k, "℃⁻¹"),
+        ("EEV 过热度 Ki", config.controller.eev_superheat.ki_per_k_s, "(℃·s)⁻¹"),
+        (
+            "低过热关阀阈值",
+            config.controller.eev_superheat.low_superheat_close_k,
+            "℃",
+        ),
+        (
+            "低过热恢复阈值",
+            config.controller.eev_superheat.low_superheat_reopen_k,
+            "℃",
+        ),
+        (
+            "EEV 最小运行开度",
+            config.controller.eev_superheat.minimum_opening * 100.0,
+            "%",
+        ),
+        (
+            "EEV 最大运行开度",
+            config.controller.eev_superheat.maximum_opening * 100.0,
+            "%",
+        ),
+        (
+            "EEV 启动预置开度",
+            config.controller.eev_superheat.startup_opening * 100.0,
+            "%",
+        ),
+        ("EEV 启动预置保持", config.controller.eev_superheat.startup_hold_s, "s"),
         ("压缩机排量", config.compressor.displacement_m3_rev * 1.0e6, "cm³/rev"),
         ("压缩机额定转速", config.compressor.speed_rev_s * 60.0, "r/min"),
         ("压缩机容积效率", config.compressor.volumetric_efficiency * 100.0, "%"),
         ("压缩机等熵效率", config.compressor.isentropic_efficiency * 100.0, "%"),
         ("压缩机机械效率", config.compressor.mechanical_efficiency * 100.0, "%"),
         ("压缩机升速时间", config.compressor.speed_ramp_s, "s"),
+        ("压缩机最低转速比例", config.compressor.minimum_speed_fraction * 100.0, "%"),
         (
             "压缩机蒸发能力上限倍率",
             config.compressor.maximum_evaporator_capacity_multiplier,
@@ -220,7 +257,17 @@ def apply_engineering_inputs(
     if "max_step_s" in values:
         payload["solver"]["max_step_s"] = float(values["max_step_s"])
     if "refrigerant" in values:
-        payload["refrigerant"]["name"] = str(values["refrigerant"])
+        refrigerant_name = str(values["refrigerant"]).strip()
+        if refrigerant_name.upper() == "R77":
+            raise ValueError(
+                "R77 不是本模型/CoolProp 可识别的制冷剂编号；"
+                "若你指的是二氧化碳，请明确输入或加载 R744（CO2）预设。"
+            )
+        payload["refrigerant"]["name"] = refrigerant_name
+    if "eev_superheat_enabled" in values:
+        payload["controller"]["eev_superheat"]["enabled"] = bool(
+            values["eev_superheat_enabled"]
+        )
 
     scaled_updates = (
         ("refrigerant_charge_kg", "refrigerant", "charge_kg", 1.0),
@@ -239,6 +286,18 @@ def apply_engineering_inputs(
             "refrigerant",
             "running_initial_high_pressure_pa",
             100_000.0,
+        ),
+        (
+            "maximum_condenser_subcool_k",
+            "refrigerant",
+            "maximum_condenser_subcool_k",
+            1.0,
+        ),
+        (
+            "minimum_condenser_outlet_approach_k",
+            "refrigerant",
+            "minimum_condenser_outlet_approach_k",
+            1.0,
         ),
         ("eev_flow_coefficient_micro_m2", "valves", "eev_flow_coefficient", 1.0e-6),
         ("eev_leakage_percent", "valves", "leakage_fraction", 0.01),
@@ -271,6 +330,12 @@ def apply_engineering_inputs(
         ),
         ("compressor_speed_ramp_s", "compressor", "speed_ramp_s", 1.0),
         (
+            "compressor_minimum_speed_percent",
+            "compressor",
+            "minimum_speed_fraction",
+            0.01,
+        ),
+        (
             "compressor_capacity_multiplier",
             "compressor",
             "maximum_evaporator_capacity_multiplier",
@@ -301,6 +366,23 @@ def apply_engineering_inputs(
     for input_key, section, field, scale in scaled_updates:
         if input_key in values:
             payload[section][field] = float(values[input_key]) * scale
+
+    eev_superheat_updates = (
+        ("eev_superheat_setpoint_k", "setpoint_k", 1.0),
+        ("eev_superheat_kp", "kp_per_k", 1.0),
+        ("eev_superheat_ki", "ki_per_k_s", 1.0),
+        ("eev_low_superheat_close_k", "low_superheat_close_k", 1.0),
+        ("eev_low_superheat_reopen_k", "low_superheat_reopen_k", 1.0),
+        ("eev_minimum_opening_percent", "minimum_opening", 0.01),
+        ("eev_maximum_opening_percent", "maximum_opening", 0.01),
+        ("eev_startup_opening_percent", "startup_opening", 0.01),
+        ("eev_startup_hold_s", "startup_hold_s", 1.0),
+    )
+    for input_key, field, scale in eev_superheat_updates:
+        if input_key in values:
+            payload["controller"]["eev_superheat"][field] = (
+                float(values[input_key]) * scale
+            )
 
     requested_coolant_name = str(values.get("coolant", source.coolant.name))
     coolant_name_changed = requested_coolant_name != source.coolant.name

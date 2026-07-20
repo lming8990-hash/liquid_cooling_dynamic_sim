@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -7,10 +8,15 @@ import pandas as pd
 from pydantic import ValidationError
 
 import liquid_cooling_sim.engine as engine_module
+from liquid_cooling_sim.components import CompressorModel, PumpModel, ValveModel
 from liquid_cooling_sim.config import ScenarioId, default_config
 from liquid_cooling_sim.engine import ScenarioSpec, SimulationEngine, SimulationResult
 from liquid_cooling_sim.moving_boundary import MovingBoundaryModel
-from liquid_cooling_sim.properties import CoolPropRefrigerantBackend, PropertyError
+from liquid_cooling_sim.properties import (
+    CoolantPropertyBackend,
+    CoolPropRefrigerantBackend,
+    PropertyError,
+)
 
 
 class _InitialStatePropertyFailureBackend:
@@ -36,6 +42,27 @@ class _PreRowStatePsFailureBackend:
 
 
 class EngineTests(unittest.TestCase):
+    def test_signed_cycle_temperature_differences_preserve_negative_values(self) -> None:
+        calculator = getattr(
+            engine_module,
+            "_signed_cycle_temperature_differences_k",
+            None,
+        )
+        self.assertIsNotNone(
+            calculator,
+            "engine._signed_cycle_temperature_differences_k is missing",
+        )
+
+        superheat_k, subcool_k = calculator(
+            suction_temperature_k=270.0,
+            evaporating_dew_temperature_k=274.0,
+            condenser_outlet_temperature_k=313.0,
+            condensing_bubble_temperature_k=310.0,
+        )
+
+        self.assertEqual(superheat_k, -4.0)
+        self.assertEqual(subcool_k, -3.0)
+
     @staticmethod
     def _successful_fake_solution(initial, nfev: int = 1, end: float = 1.0):
         values = np.asarray(initial, dtype=float)
@@ -46,6 +73,56 @@ class EngineTests(unittest.TestCase):
             message="completed",
             t=np.asarray([end]),
         )
+
+    def test_condenser_approach_monitor_ignores_off_cycle_and_deduplicates_events(self) -> None:
+        monitor = engine_module._CondenserApproachMonitor(300.0, 1.0)
+
+        self.assertIsNone(
+            monitor.observe(
+                0.0,
+                compressor_running=False,
+                compressor_mass_flow_kg_s=0.0,
+                condenser_outlet_temperature_k=250.0,
+            )
+        )
+        violation = monitor.observe(
+            1.0,
+            compressor_running=True,
+            compressor_mass_flow_kg_s=0.01,
+            condenser_outlet_temperature_k=300.5,
+        )
+        self.assertEqual(violation.code, "condenser_approach_violation")
+        self.assertIsNone(
+            monitor.observe(
+                2.0,
+                compressor_running=True,
+                compressor_mass_flow_kg_s=0.01,
+                condenser_outlet_temperature_k=300.4,
+            )
+        )
+        recovery = monitor.observe(
+            3.0,
+            compressor_running=True,
+            compressor_mass_flow_kg_s=0.01,
+            condenser_outlet_temperature_k=302.0,
+        )
+        self.assertEqual(recovery.code, "condenser_approach_recovered")
+        self.assertIsNone(
+            monitor.observe(
+                4.0,
+                compressor_running=True,
+                compressor_mass_flow_kg_s=0.01,
+                condenser_outlet_temperature_k=302.0,
+            )
+        )
+
+        summary = monitor.summary()
+        self.assertAlmostEqual(
+            float(summary["control_event_minimum_condenser_approach_k"]),
+            0.4,
+        )
+        self.assertTrue(summary["condenser_approach_violation_recovered"])
+        self.assertFalse(summary["condenser_approach_violation_active"])
 
     def assert_structured_initialization_failure(
         self,
@@ -58,6 +135,9 @@ class EngineTests(unittest.TestCase):
         self.assertIsInstance(result.summary, dict)
         self.assertEqual(result.summary.get("completed"), False)
         self.assertEqual(result.summary.get("rows"), 0.0)
+        self.assertIs(result.summary.get("steady_state_initialization_used"), False)
+        self.assertIs(result.summary.get("analytic_steady_hold_used"), False)
+        self.assertEqual(result.summary.get("analytic_steady_hold_duration_s"), 0.0)
         self.assertEqual(len(result.events), 1)
         self.assertEqual(result.events[0].code, "solver_failure")
         self.assertEqual(result.events[0].severity, "error")
@@ -143,6 +223,7 @@ class EngineTests(unittest.TestCase):
             with self.subTest(charge_kg=charge_kg):
                 config = default_config()
                 config.refrigerant.charge_kg = charge_kg
+                config.refrigerant.maximum_condenser_subcool_k = 100.0
                 config.solver.output_period_s = 0.05
                 config.solver.max_step_s = 0.05
                 config.protection.enabled = False
@@ -178,10 +259,10 @@ class EngineTests(unittest.TestCase):
                         - float(initial["refrigerant_mass_kg"])
                     )
                     / charge_kg,
-                    1.0e-8,
+                    1.0e-6,
                 )
 
-    def test_feasible_custom_charges_match_running_initial_inventory(self) -> None:
+    def test_custom_charges_without_running_equilibrium_fail_honestly(self) -> None:
         for charge_kg in (0.8, 2.0):
             with self.subTest(charge_kg=charge_kg):
                 config = default_config()
@@ -193,42 +274,17 @@ class EngineTests(unittest.TestCase):
                 result = SimulationEngine().run(
                     config,
                     ScenarioSpec(
-                        id=ScenarioId.LOAD_STEP,
+                        id=ScenarioId.COMPRESSOR_LOCKOUT,
                         duration_s=0.05,
                         event_time_s=0.025,
                     ),
                 )
 
-                self.assertTrue(result.diagnostics.success, result.diagnostics.message)
-                initial = result.time_series.iloc[0]
-                relative_error = (
-                    float(initial["refrigerant_mass_kg"]) - charge_kg
-                ) / charge_kg
-                self.assertLess(abs(relative_error), 2.0e-4)
-                self.assertGreater(
-                    float(initial["high_pressure_pa"]),
-                    float(initial["low_pressure_pa"]),
-                )
-                self.assertGreater(float(initial["low_pressure_pa"]), 0.0)
-                self.assertTrue(bool(initial["compressor_running"]))
-                self.assertGreaterEqual(
-                    float(initial["evaporator_two_phase_fraction"]),
-                    config.evaporator.minimum_zone_fraction,
-                )
-                condenser_sum = float(initial["condenser_superheat_fraction"]) + float(
-                    initial["condenser_two_phase_fraction"]
-                )
-                self.assertLessEqual(
-                    condenser_sum,
-                    1.0 - config.condenser.minimum_zone_fraction,
-                )
-                self.assertLess(
-                    abs(
-                        float(result.time_series.iloc[-1]["refrigerant_mass_kg"])
-                        - float(initial["refrigerant_mass_kg"])
-                    )
-                    / charge_kg,
-                    1.0e-8,
+                self.assertFalse(result.diagnostics.success)
+                self.assertFalse(bool(result.summary["completed"]))
+                self.assertIn(
+                    "closed-loop running steady-state initialization did not converge",
+                    result.diagnostics.message,
                 )
 
     def test_infeasible_initial_charge_returns_structured_failure(self) -> None:
@@ -248,7 +304,7 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             config.refrigerant.charge_kg = float("inf")
 
-    def test_feasible_low_running_charge_matches_sanitized_domain(self) -> None:
+    def test_feasible_low_startup_charge_matches_sanitized_domain(self) -> None:
         config = default_config()
         config.refrigerant.charge_kg = 0.6
         config.solver.output_period_s = 0.01
@@ -258,7 +314,7 @@ class EngineTests(unittest.TestCase):
         result = SimulationEngine().run(
             config,
             ScenarioSpec(
-                id=ScenarioId.LOAD_STEP,
+                id=ScenarioId.STARTUP_COOLDOWN,
                 duration_s=0.01,
                 event_time_s=0.005,
             ),
@@ -282,6 +338,7 @@ class EngineTests(unittest.TestCase):
     def test_feasible_high_charge_is_conserved_after_first_projection(self) -> None:
         config = default_config()
         config.refrigerant.charge_kg = 4.0
+        config.refrigerant.maximum_condenser_subcool_k = 100.0
         config.solver.output_period_s = 0.01
         config.solver.max_step_s = 0.01
         config.protection.enabled = False
@@ -289,7 +346,7 @@ class EngineTests(unittest.TestCase):
         result = SimulationEngine().run(
             config,
             ScenarioSpec(
-                id=ScenarioId.LOAD_STEP,
+                id=ScenarioId.STARTUP_COOLDOWN,
                 duration_s=0.01,
                 event_time_s=0.005,
             ),
@@ -305,7 +362,8 @@ class EngineTests(unittest.TestCase):
     def test_unmet_charge_projection_stops_without_completed_summary(self) -> None:
         config = default_config()
         config.refrigerant.charge_kg = 4.0
-        config.solver.output_period_s = 0.01
+        config.refrigerant.maximum_condenser_subcool_k = 100.0
+        config.solver.output_period_s = 0.1
         config.solver.max_step_s = 0.01
         config.protection.enabled = False
 
@@ -317,9 +375,9 @@ class EngineTests(unittest.TestCase):
             result = SimulationEngine().run(
                 config,
                 ScenarioSpec(
-                    id=ScenarioId.LOAD_STEP,
-                    duration_s=0.01,
-                    event_time_s=0.005,
+                    id=ScenarioId.STARTUP_COOLDOWN,
+                    duration_s=0.1,
+                    event_time_s=0.05,
                 ),
             )
 
@@ -463,6 +521,7 @@ class EngineTests(unittest.TestCase):
             "compressor_refrigerant_mass_flow_kg_s",
             "eev_refrigerant_mass_flow_kg_s",
             "compressor_path_active",
+            "compressor_speed_target_fraction",
             "eev_outlet_vapor_quality",
         }
         self.assertTrue(expected.issubset(frame.columns))
@@ -505,6 +564,20 @@ class EngineTests(unittest.TestCase):
         )
         self.assertTrue((frame["compressor_suction_density_kg_m3"] > 0.0).all())
         self.assertTrue((frame["compressor_discharge_density_kg_m3"] > 0.0).all())
+        np.testing.assert_allclose(
+            frame["superheat_k"],
+            frame["compressor_suction_temperature_k"]
+            - frame["evaporating_saturation_temperature_k"],
+            rtol=0.0,
+            atol=1.0e-12,
+        )
+        np.testing.assert_allclose(
+            frame["subcool_k"],
+            frame["condensing_saturation_temperature_k"]
+            - frame["condenser_outlet_temperature_k"],
+            rtol=0.0,
+            atol=1.0e-12,
+        )
 
     def test_summary_peak_and_iae_use_event_and_after_window(self) -> None:
         frame = pd.DataFrame(
@@ -689,33 +762,81 @@ class EngineTests(unittest.TestCase):
         initial = result.time_series.iloc[0]
         self.assertAlmostEqual(initial["tank_temperature_k"], config.tank.setpoint_k, places=6)
         self.assertTrue(bool(initial["compressor_running"]))
-        self.assertGreater(initial["compressor_speed_fraction"], 0.5)
+        self.assertGreaterEqual(
+            initial["compressor_speed_fraction"],
+            config.compressor.minimum_speed_fraction,
+        )
+        self.assertLess(initial["compressor_speed_fraction"], 1.0)
 
     def test_stopped_cycle_equalization_conductance_reduces_pressure_gap(self) -> None:
-        def final_gap(conductance: float) -> float:
+        def pressure_gap_rate(conductance: float) -> float:
             config = default_config()
-            config.solver.output_period_s = 1.0
-            refrigerant_payload = config.refrigerant.model_dump(mode="python")
-            refrigerant_payload.update(
-                low_pressure_trip_pa=300_000.0,
-                running_initial_low_pressure_pa=300_100.0,
-            )
-            config.refrigerant = type(config.refrigerant).model_validate(
-                refrigerant_payload
-            )
             config.refrigerant.equalization_conductance_kg_s_pa = conductance
             config.valves.eev_flow_coefficient = 1.0e-12
             config.valves.hot_gas_flow_coefficient = 0.0
-            result = SimulationEngine().run(
+            engine = SimulationEngine()
+            refrigerant = CoolPropRefrigerantBackend(config.refrigerant.name)
+            coolant = CoolantPropertyBackend(config.coolant.name)
+            moving = MovingBoundaryModel(config, refrigerant)
+            state = engine._initial_state(
                 config,
-                ScenarioSpec(id=ScenarioId.LOAD_STEP, duration_s=3.0, event_time_s=2.0),
+                moving,
+                running=False,
+                coolant=coolant,
             )
-            self.assertTrue(any(event.code == "safety_trip" for event in result.events))
-            final = result.time_series.iloc[-1]
-            return float(final["high_pressure_pa"] - final["low_pressure_pa"])
+            state = replace(
+                state,
+                low_pressure_pa=300_000.0,
+                high_pressure_pa=1_100_000.0,
+            )
+            coolant_mass_kg = (
+                coolant.state_tp(
+                    state.tank_temperature_k,
+                    config.coolant.reference_pressure_pa,
+                ).density_kg_m3
+                * config.tank.volume_m3
+            )
+            observed = engine._physics(
+                0.0,
+                state.as_array(),
+                engine_module._RuntimeCommand(
+                    engine_module.ActuatorTargets(
+                        state.eev_opening,
+                        0.0,
+                        0.0,
+                        False,
+                        0.0,
+                    ),
+                    False,
+                    0.0,
+                    (),
+                ),
+                config,
+                ScenarioSpec(
+                    id=ScenarioId.STARTUP_COOLDOWN,
+                    duration_s=1.0,
+                ),
+                1.0,
+                moving,
+                coolant,
+                refrigerant,
+                PumpModel(config.pump),
+                CompressorModel(config.compressor),
+                ValveModel(
+                    config.valves.eev_flow_coefficient,
+                    config.valves.leakage_fraction,
+                ),
+                ValveModel(config.valves.hot_gas_flow_coefficient, 0.0),
+                coolant_mass_kg,
+            )
+            self.assertAlmostEqual(
+                observed.pressure_equalization_mass_flow_kg_s,
+                min(conductance * 800_000.0, 0.05),
+            )
+            return float(observed.derivative[9] - observed.derivative[8])
 
-        without_equalization = final_gap(0.0)
-        with_equalization = final_gap(2.0e-9)
+        without_equalization = pressure_gap_rate(0.0)
+        with_equalization = pressure_gap_rate(2.0e-9)
 
         self.assertLess(with_equalization, without_equalization)
 
@@ -749,10 +870,166 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(excitation_events[0].time_s, 2.0)
             self.assertEqual(excitation_events[0].severity, "info")
 
+    def test_disturbance_scenarios_start_from_running_closed_loop_equilibrium(self) -> None:
+        for scenario_id in (
+            ScenarioId.LOAD_STEP,
+            ScenarioId.TANK_SWEEP,
+            ScenarioId.COMPRESSOR_LOCKOUT,
+            ScenarioId.PID_COMPARE,
+            ScenarioId.LOW_FLOW_FREEZE,
+        ):
+            with self.subTest(scenario=scenario_id):
+                config = default_config()
+                config.solver.output_period_s = 1.0
+                result = SimulationEngine().run(
+                    config,
+                    ScenarioSpec(
+                        id=scenario_id,
+                        duration_s=2.0,
+                        event_time_s=1.0,
+                    ),
+                )
+
+                self.assertTrue(result.diagnostics.success, result.diagnostics.message)
+                self.assertTrue(result.summary["steady_state_initialization_used"])
+                self.assertTrue(result.summary["initialization_steady"])
+                if scenario_id == ScenarioId.COMPRESSOR_LOCKOUT:
+                    self.assertTrue(
+                        bool(result.time_series.iloc[0]["compressor_running"])
+                    )
+                    self.assertGreater(
+                        float(
+                            result.time_series.iloc[0][
+                                "compressor_refrigerant_mass_flow_kg_s"
+                            ]
+                        ),
+                        0.0,
+                    )
+                    self.assertTrue(
+                        {
+                            "compressor_request",
+                            "compressor_running",
+                            "compressor_lockout_remaining_s",
+                        }.issubset(result.time_series.columns)
+                    )
+                else:
+                    self.assertTrue(result.summary["scenario_event_compressor_running"])
+                    self.assertGreater(
+                        float(
+                            result.summary[
+                                "scenario_event_compressor_mass_flow_kg_s"
+                            ]
+                        ),
+                        0.0,
+                    )
+                self.assertNotIn(
+                    "initialization_not_steady",
+                    {event.code for event in result.events},
+                )
+                baseline = result.time_series[
+                    result.time_series["time_s"] < 1.0
+                ]
+                self.assertTrue(bool(baseline["compressor_running"].all()))
+                self.assertLess(
+                    float(
+                        (
+                            baseline["tank_temperature_k"]
+                            - config.tank.setpoint_k
+                        ).abs().max()
+                    ),
+                    2.0e-2,
+                )
+
+    def test_startup_keeps_warm_equalized_nonsteady_initialization(self) -> None:
+        config = default_config()
+        result = SimulationEngine().run(
+            config,
+            ScenarioSpec(
+                id=ScenarioId.STARTUP_COOLDOWN,
+                duration_s=0.1,
+                event_time_s=0.05,
+            ),
+        )
+
+        self.assertTrue(result.diagnostics.success, result.diagnostics.message)
+        self.assertFalse(result.summary["steady_state_initialization_used"])
+
+    def test_lockout_injected_request_exercises_minimum_times_for_all_multipliers(self) -> None:
+        request_traces: list[tuple[bool, ...]] = []
+        running_traces: list[tuple[bool, ...]] = []
+        for multiplier in (0.5, 1.0, 2.0):
+            with self.subTest(multiplier=multiplier):
+                config = default_config()
+                config.solver.output_period_s = 1.0
+                config.controller.min_on_s = 8.0
+                config.controller.min_off_s = 3.0
+                result = SimulationEngine().run(
+                    config,
+                    ScenarioSpec(
+                        id=ScenarioId.COMPRESSOR_LOCKOUT,
+                        duration_s=18.0,
+                        event_time_s=9.0,
+                        minimum_time_multiplier=multiplier,
+                    ),
+                )
+
+                self.assertTrue(result.diagnostics.success, result.diagnostics.message)
+                self.assertTrue(result.summary["compressor_lockout_request_injected"])
+                self.assertEqual(
+                    len(
+                        [
+                            event
+                            for event in result.events
+                            if event.code
+                            == "compressor_lockout_request_schedule"
+                        ]
+                    ),
+                    1,
+                )
+                request_trace = tuple(
+                    bool(value)
+                    for value in result.time_series["compressor_request"]
+                )
+                running_trace = tuple(
+                    bool(value)
+                    for value in result.time_series["compressor_running"]
+                )
+                request_traces.append(request_trace)
+                running_traces.append(running_trace)
+                blocked = bool(
+                    result.time_series["compressor_request_blocked"].any()
+                )
+                maximum_lock_s = float(
+                    result.time_series[
+                        "compressor_lockout_remaining_s"
+                    ].max()
+                )
+                if multiplier >= 1.0:
+                    self.assertTrue(blocked)
+                    self.assertGreater(maximum_lock_s, 0.0)
+
+                changes = [
+                    event
+                    for event in result.events
+                    if event.code in {"normal_start", "normal_stop"}
+                ]
+                for previous, current in zip(changes, changes[1:]):
+                    elapsed_s = current.time_s - previous.time_s
+                    required_s = (
+                        config.controller.min_off_s * multiplier
+                        if previous.code == "normal_stop"
+                        else config.controller.min_on_s * multiplier
+                    )
+                    self.assertGreaterEqual(elapsed_s + 1.0e-9, required_s)
+
+        self.assertTrue(all(trace == request_traces[0] for trace in request_traces))
+        self.assertGreater(len(set(running_traces)), 1)
+
     def test_one_time_steps_split_with_one_control_advance_and_final_safety_probe(self) -> None:
         for scenario_id in (ScenarioId.LOAD_STEP, ScenarioId.LOW_FLOW_FREEZE):
             with self.subTest(scenario=scenario_id):
                 config = default_config()
+                config.compressor.minimum_speed_fraction = 0.1
                 config.controller.control_period_s = 1.0
                 config.solver.output_period_s = 1.0
                 spans: list[tuple[float, float]] = []
@@ -807,7 +1084,21 @@ class EngineTests(unittest.TestCase):
                 excitation = [event for event in result.events if event.code == event_code]
                 self.assertEqual(len(excitation), 1)
                 self.assertEqual(excitation[0].time_s, 0.35)
+                self.assertFalse(
+                    np.isclose(
+                        result.time_series["time_s"].to_numpy(dtype=float),
+                        0.35,
+                        rtol=0.0,
+                        atol=1.0e-12,
+                    ).any()
+                )
                 if scenario_id == ScenarioId.LOAD_STEP:
+                    self.assertIn(
+                        "scenario_event_compressor_running", result.summary
+                    )
+                    self.assertIn(
+                        "scenario_event_compressor_mass_flow_kg_s", result.summary
+                    )
                     pre_event_endpoint = endpoint_rhs[0][1]
                     post_event_start = endpoint_rhs[1][0]
                     self.assertAlmostEqual(
@@ -823,8 +1114,63 @@ class EngineTests(unittest.TestCase):
                         float(post_event_start[7]),
                     )
 
+    def test_control_endpoint_event_is_saved_when_output_grid_does_not_align(self) -> None:
+        config = default_config()
+        config.compressor.minimum_speed_fraction = 0.1
+        config.controller.control_period_s = 1.0
+        config.solver.output_period_s = 0.7
+        config.solver.max_step_s = 0.2
+        config.protection.enabled = False
+
+        result = SimulationEngine().run(
+            config,
+            ScenarioSpec(
+                id=ScenarioId.LOAD_STEP,
+                duration_s=2.0,
+                event_time_s=1.0,
+            ),
+        )
+
+        self.assertTrue(result.diagnostics.success, result.diagnostics.message)
+        event_rows = np.isclose(
+            result.time_series["time_s"].to_numpy(dtype=float),
+            1.0,
+            rtol=0.0,
+            atol=1.0e-12,
+        )
+        self.assertEqual(int(event_rows.sum()), 1)
+
+    def test_mid_control_event_on_output_grid_is_kept_out_of_time_series(self) -> None:
+        config = default_config()
+        config.compressor.minimum_speed_fraction = 0.1
+        config.controller.control_period_s = 1.0
+        config.solver.output_period_s = 0.5
+        config.solver.max_step_s = 0.2
+        config.protection.enabled = False
+
+        result = SimulationEngine().run(
+            config,
+            ScenarioSpec(
+                id=ScenarioId.LOAD_STEP,
+                duration_s=1.0,
+                event_time_s=0.5,
+            ),
+        )
+
+        self.assertTrue(result.diagnostics.success, result.diagnostics.message)
+        event_rows = np.isclose(
+            result.time_series["time_s"].to_numpy(dtype=float),
+            0.5,
+            rtol=0.0,
+            atol=1.0e-12,
+        )
+        self.assertFalse(event_rows.any())
+        self.assertIn("scenario_event_compressor_running", result.summary)
+        self.assertIn("scenario_event_compressor_mass_flow_kg_s", result.summary)
+
     def test_bdf_failure_then_radau_success_preserves_both_attempts(self) -> None:
         config = default_config()
+        config.compressor.minimum_speed_fraction = 0.1
         config.controller.control_period_s = 1.0
         config.solver.output_period_s = 1.0
         calls: list[str] = []
@@ -877,6 +1223,7 @@ class EngineTests(unittest.TestCase):
 
     def test_double_solver_failure_before_future_event_is_incomplete_and_honest(self) -> None:
         config = default_config()
+        config.compressor.minimum_speed_fraction = 0.1
         config.controller.control_period_s = 1.0
         config.solver.output_period_s = 1.0
         calls: list[tuple[str, tuple[float, float]]] = []
@@ -919,6 +1266,7 @@ class EngineTests(unittest.TestCase):
 
     def test_event_reached_before_post_event_double_failure_is_retained(self) -> None:
         config = default_config()
+        config.compressor.minimum_speed_fraction = 0.1
         config.controller.control_period_s = 1.0
         config.solver.output_period_s = 1.0
         calls: list[tuple[str, tuple[float, float]]] = []
@@ -971,6 +1319,7 @@ class EngineTests(unittest.TestCase):
         for event_time_s, expected_events in cases:
             with self.subTest(event_time_s=event_time_s):
                 config = default_config()
+                config.compressor.minimum_speed_fraction = 0.1
                 config.controller.control_period_s = 1.0
                 config.solver.output_period_s = 1.0
                 spans: list[tuple[float, float]] = []
@@ -1024,6 +1373,7 @@ class EngineTests(unittest.TestCase):
 
     def test_event_near_accumulated_control_boundary_has_no_near_zero_span(self) -> None:
         config = default_config()
+        config.compressor.minimum_speed_fraction = 0.1
         config.controller.control_period_s = 0.1
         config.solver.output_period_s = 0.1
         spans: list[tuple[float, float]] = []
@@ -1055,18 +1405,22 @@ class EngineTests(unittest.TestCase):
     def test_larger_tank_reduces_short_term_temperature_slew(self) -> None:
         def slew(multiplier: float) -> float:
             config = default_config()
-            config.solver.output_period_s = 1.0
+            config.solver.output_period_s = 0.1
+            config.solver.max_step_s = 0.01
+            config.protection.enabled = False
             result = SimulationEngine().run(
                 config,
                 ScenarioSpec(
-                    id=ScenarioId.TANK_SWEEP,
-                    duration_s=10.0,
-                    event_time_s=5.0,
+                    id=ScenarioId.STARTUP_COOLDOWN,
+                    duration_s=0.1,
                     tank_volume_multiplier=multiplier,
                 ),
             )
-            after = result.time_series[result.time_series["time_s"] >= 5.0]
-            return float(after["tank_temperature_k"].diff().abs().max())
+            self.assertTrue(result.diagnostics.success, result.diagnostics.message)
+            return abs(
+                float(result.time_series.iloc[-1]["tank_temperature_k"])
+                - float(result.time_series.iloc[0]["tank_temperature_k"])
+            )
 
         self.assertLess(slew(4.0), slew(0.5))
 

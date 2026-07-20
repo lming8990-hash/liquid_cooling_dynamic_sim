@@ -35,7 +35,7 @@ class CoolantConfig(StrictModel):
 
 class RefrigerantConfig(StrictModel):
     name: str = "R134a"
-    charge_kg: float = Field(default=1.1498, gt=0.0)
+    charge_kg: float = Field(default=1.2, gt=0.0)
     low_line_volume_m3: float = Field(default=0.0010, gt=0.0)
     high_line_volume_m3: float = Field(default=0.0004, gt=0.0)
     low_pressure_trip_pa: float = Field(default=80_000.0, gt=0.0)
@@ -44,7 +44,12 @@ class RefrigerantConfig(StrictModel):
     running_initial_low_pressure_pa: float = Field(default=260_000.0, gt=0.0)
     running_initial_high_pressure_pa: float = Field(default=1_050_000.0, gt=0.0)
     maximum_evaporator_superheat_k: float = Field(default=150.0, gt=0.1, le=150.0)
-    maximum_condenser_subcool_k: float = Field(default=100.0, gt=0.1, le=100.0)
+    maximum_condenser_subcool_k: float = Field(default=20.0, gt=0.1, le=100.0)
+    minimum_condenser_outlet_approach_k: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=30.0,
+    )
     property_temperature_margin_k: float = Field(default=0.5, gt=0.0, le=10.0)
 
     @model_validator(mode="before")
@@ -159,12 +164,13 @@ class HeatExchangerConfig(StrictModel):
 
 
 class CompressorConfig(StrictModel):
-    displacement_m3_rev: float = Field(default=28.0e-6, gt=0.0)
+    displacement_m3_rev: float = Field(default=42.0e-6, gt=0.0)
     speed_rev_s: float = Field(default=50.0, gt=0.0)
     volumetric_efficiency: float = Field(default=0.76, gt=0.0, le=1.0)
     isentropic_efficiency: float = Field(default=0.68, gt=0.0, le=1.0)
     mechanical_efficiency: float = Field(default=0.92, gt=0.0, le=1.0)
     speed_ramp_s: float = Field(default=8.0, gt=0.0)
+    minimum_speed_fraction: float = Field(default=0.15, gt=0.0, le=1.0)
     maximum_evaporator_capacity_multiplier: float = Field(
         default=1.5,
         gt=0.0,
@@ -173,17 +179,52 @@ class CompressorConfig(StrictModel):
 
 
 class ValveConfig(StrictModel):
-    eev_flow_coefficient: float = Field(default=1.0e-6, gt=0.0)
+    eev_flow_coefficient: float = Field(default=2.0e-6, gt=0.0)
     hot_gas_flow_coefficient: float = Field(default=4.0e-8, ge=0.0)
     leakage_fraction: float = Field(default=0.002, ge=0.0, le=0.1)
     actuator_time_constant_s: float = Field(default=4.0, gt=0.0)
     maximum_rate_per_s: float = Field(default=0.08, gt=0.0)
 
 
+class EEVSuperheatControlConfig(StrictModel):
+    """Independent EEV superheat loop and low-superheat final override."""
+
+    enabled: bool = True
+    setpoint_k: float = Field(default=5.0, gt=0.1, le=50.0)
+    kp_per_k: float = Field(default=0.039, ge=0.0, le=2.0)
+    ki_per_k_s: float = Field(default=0.0013, ge=0.0, le=1.0)
+    kd_s_per_k: float = Field(default=0.0, ge=0.0, le=10.0)
+    derivative_filter_s: float = Field(default=5.0, gt=0.0, le=300.0)
+    low_superheat_close_k: float = Field(default=2.0, ge=0.1, le=30.0)
+    low_superheat_reopen_k: float = Field(default=4.0, gt=0.1, le=40.0)
+    minimum_opening: float = Field(default=0.02, ge=0.0, lt=1.0)
+    maximum_opening: float = Field(default=1.0, gt=0.0, le=1.0)
+    startup_opening: float = Field(default=0.20, ge=0.0, le=1.0)
+    startup_hold_s: float = Field(default=5.0, ge=0.0, le=300.0)
+
+    @model_validator(mode="after")
+    def ordered_thresholds_and_openings(self) -> "EEVSuperheatControlConfig":
+        if self.low_superheat_reopen_k <= self.low_superheat_close_k:
+            raise ValueError(
+                "EEV low-superheat reopen threshold must exceed the close threshold"
+            )
+        if self.setpoint_k < self.low_superheat_reopen_k:
+            raise ValueError(
+                "EEV superheat setpoint must not be below the low-superheat reopen threshold"
+            )
+        if self.minimum_opening >= self.maximum_opening:
+            raise ValueError("EEV minimum opening must be below maximum opening")
+        if not self.minimum_opening <= self.startup_opening <= self.maximum_opening:
+            raise ValueError(
+                "EEV startup opening must lie inside the configured opening range"
+            )
+        return self
+
+
 class ControllerConfig(StrictModel):
-    kp_per_k: float = Field(default=0.28, ge=0.0)
-    ki_per_k_s: float = Field(default=0.0035, ge=0.0)
-    kd_s_per_k: float = Field(default=1.5, ge=0.0)
+    kp_per_k: float = Field(default=1.0, ge=0.0)
+    ki_per_k_s: float = Field(default=0.015, ge=0.0)
+    kd_s_per_k: float = Field(default=0.5, ge=0.0)
     derivative_filter_s: float = Field(default=8.0, gt=0.0)
     deadband_k: float = Field(default=0.10, ge=0.0)
     compressor_start_error_k: float = Field(default=0.35, ge=0.0)
@@ -192,6 +233,9 @@ class ControllerConfig(StrictModel):
     min_off_s: float = Field(default=300.0, ge=0.0)
     control_period_s: float = Field(default=1.0, gt=0.0)
     heater_max_w: float = Field(default=1200.0, ge=0.0)
+    eev_superheat: EEVSuperheatControlConfig = Field(
+        default_factory=EEVSuperheatControlConfig
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -277,8 +321,8 @@ class ProtectionConfig(StrictModel):
 class SolverConfig(StrictModel):
     duration_s: float = Field(default=180.0, gt=0.0)
     output_period_s: float = Field(default=2.0, gt=0.0)
-    rtol: float = Field(default=1.0e-7, gt=0.0, lt=0.1)
-    atol: float = Field(default=1.0e-9, gt=0.0, lt=0.1)
+    rtol: float = Field(default=1.0e-5, gt=0.0, lt=0.1)
+    atol: float = Field(default=1.0e-7, gt=0.0, lt=0.1)
     max_step_s: float = Field(default=2.0, gt=0.0)
     method: Literal["BDF"] = "BDF"
     retry_method: Literal["Radau"] = "Radau"
