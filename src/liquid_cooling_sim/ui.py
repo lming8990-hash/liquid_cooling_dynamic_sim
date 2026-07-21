@@ -13,7 +13,7 @@ from .config import ScenarioId, SimulationConfig
 SCENARIO_NAMES: dict[ScenarioId, str] = {
     ScenarioId.STARTUP_COOLDOWN: "启动降温",
     ScenarioId.LOAD_STEP: "负载突变",
-    ScenarioId.TANK_SWEEP: "缓冲水箱容积",
+    ScenarioId.TANK_SWEEP: "有效液体容积扫描",
     ScenarioId.COMPRESSOR_LOCKOUT: "压缩机最小开停时间",
     ScenarioId.PID_COMPARE: "PID 参数对比",
     ScenarioId.LOW_FLOW_FREEZE: "低流量冻结",
@@ -61,7 +61,17 @@ def _engineering_config_fields(
 
     return (
         ("名义热负载输入", config.load.rated_power_w / 1000.0, "kW"),
-        ("缓冲水箱", config.tank.volume_m3 * 1000.0, "L"),
+        (
+            "液体回路拓扑",
+            "混合水箱参与循环" if config.tank.in_loop else "水箱旁通直通循环",
+            "",
+        ),
+        ("混合水箱容积", config.tank.volume_m3 * 1000.0, "L"),
+        (
+            "直通回路等效液体容积",
+            config.tank.direct_loop_volume_m3 * 1000.0,
+            "L",
+        ),
         ("标称循环流量", config.pump.nominal_flow_m3_s * 60_000.0, "L/min"),
         ("泵系统阻力系数（自动重算）", config.pump.system_resistance_pa_s2_m6, "Pa·s²·m⁻⁶"),
         ("温度设定值", config.tank.setpoint_k - 273.15, "°C"),
@@ -218,6 +228,12 @@ def apply_engineering_inputs(
         payload["load"]["rated_power_w"] = float(values["load_kw"]) * 1000.0
     if "tank_l" in values:
         payload["tank"]["volume_m3"] = float(values["tank_l"]) / 1000.0
+    if "tank_in_loop" in values:
+        payload["tank"]["in_loop"] = bool(values["tank_in_loop"])
+    if "direct_loop_volume_l" in values:
+        payload["tank"]["direct_loop_volume_m3"] = (
+            float(values["direct_loop_volume_l"]) / 1000.0
+        )
     if "setpoint_c" in values:
         payload["tank"]["setpoint_k"] = float(values["setpoint_c"]) + 273.15
     if "initial_c" in values:

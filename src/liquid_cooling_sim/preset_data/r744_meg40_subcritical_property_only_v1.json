@@ -23,7 +23,9 @@
     "fallback_cp_j_kg_k": 3600.0
   },
   "tank": {
+    "in_loop": true,
     "volume_m3": 0.02,
+    "direct_loop_volume_m3": 0.002,
     "ambient_ua_w_k": 4.0,
     "initial_temperature_k": 303.15,
     "setpoint_k": 293.15

@@ -21,6 +21,20 @@ class StreamlitAppTests(unittest.TestCase):
         "不作为厂家选型、性能承诺或安全认证依据。"
     )
 
+    def test_results_navigation_switches_to_distinct_content_views(self) -> None:
+        app = AppTest.from_file("app.py", default_timeout=20).run()
+
+        for route in ("时序曲线", "云图总览", "点位数据", "事件日志", "诊断信息"):
+            with self.subTest(route=route):
+                navigation_button = next(
+                    item for item in app.button if item.label == route
+                )
+                navigation_button.click().run()
+
+                self.assertEqual(app.exception, [])
+                self.assertEqual(app.session_state["dashboard_route"], route)
+                self.assertIn(route, {item.value for item in app.header})
+
     def test_batch_comparison_kpis_use_effective_config_helper_setpoint(self) -> None:
         batch_config = default_config()
         batch_config.tank.setpoint_k = 292.65

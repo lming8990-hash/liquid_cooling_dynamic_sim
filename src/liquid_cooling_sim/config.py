@@ -102,10 +102,33 @@ class RefrigerantConfig(StrictModel):
 
 
 class TankConfig(StrictModel):
+    """Liquid-side thermal inventory and optional mixed-tank topology.
+
+    ``tank_temperature_k`` remains the public control-node state in both
+    topologies.  With the tank in the loop it is the perfectly mixed tank
+    temperature.  With the tank bypassed it represents the loop supply/pump
+    inlet temperature and ``direct_loop_volume_m3`` supplies the finite liquid
+    inventory retained in pipes, cold plates and the evaporator liquid side.
+    """
+
+    in_loop: bool = True
     volume_m3: float = Field(default=0.020, gt=0.0)
+    direct_loop_volume_m3: float = Field(default=0.002, gt=0.0)
     ambient_ua_w_k: float = Field(default=4.0, ge=0.0)
     initial_temperature_k: float = Field(default=303.15, gt=150.0, lt=450.0)
     setpoint_k: float = Field(default=293.15, gt=150.0, lt=450.0)
+
+    @property
+    def active_volume_m3(self) -> float:
+        """Return the liquid inventory participating in the energy balance."""
+
+        return self.volume_m3 if self.in_loop else self.direct_loop_volume_m3
+
+    @property
+    def active_ambient_ua_w_k(self) -> float:
+        """Return active tank-to-ambient conductance for the selected topology."""
+
+        return self.ambient_ua_w_k if self.in_loop else 0.0
 
 
 class LoadConfig(StrictModel):

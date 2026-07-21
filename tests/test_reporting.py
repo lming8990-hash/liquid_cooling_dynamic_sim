@@ -225,6 +225,20 @@ class TechnicalReportTests(unittest.TestCase):
         self.assertNotIn("设备合格", markdown)
         self.assertNotIn("选型通过", markdown)
 
+    def test_direct_loop_report_discloses_topology_inventory_and_limit(self) -> None:
+        batch, config = report_batch()
+        config.tank.in_loop = False
+        config.tank.direct_loop_volume_m3 = 0.0025
+
+        report = build_technical_report(batch, config, "测试工况")
+        markdown = report.to_markdown()
+
+        self.assertIn("水箱旁通直通循环", markdown)
+        self.assertIn("有效等效液体库存 2.5 L", markdown)
+        self.assertIn("回路供液温度由", markdown)
+        self.assertNotIn("水箱温度由", markdown)
+        self.assertIn("不包含管路分布温差、输运延迟或局部热漏", markdown)
+
     def test_warning_and_trip_thresholds_receive_distinct_verdicts(self) -> None:
         warning_batch, config = report_batch(flow_ratio=0.60)
         risk_batch, _ = report_batch(flow_ratio=0.40)

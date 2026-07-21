@@ -182,6 +182,7 @@ def _validate_cloud_frame(
 def thermal_state_cloud_figure(
     frame: pd.DataFrame,
     units: DisplayUnits | None = None,
+    config: SimulationConfig | None = None,
 ) -> go.Figure:
     """Build a temperature heatmap from saved, discrete model measurements.
 
@@ -203,9 +204,14 @@ def thermal_state_cloud_figure(
         chart_name="离散测点热力云图",
     )
     units = _display_units(units)
+    control_node_label = (
+        "水箱"
+        if config is None or config.tank.in_loop
+        else "回路供液"
+    )
     measurements = (
         ("负载实体", "load_temperature_k"),
-        ("水箱", "tank_temperature_k"),
+        (control_node_label, "tank_temperature_k"),
         ("蒸发器最低壁温", "evaporator_wall_min_k"),
         ("冷凝器平均壁温", "condenser_wall_mean_k"),
     )
@@ -405,8 +411,11 @@ def temperature_figure(
     units = _display_units(units)
     time_values = units.time_from_s(frame["time_s"])
     figure = go.Figure()
+    control_temperature_label = (
+        "水箱温度" if config.tank.in_loop else "回路供液温度"
+    )
     series = (
-        ("水箱温度", units.temperature_from_k(frame["tank_temperature_k"]), _COLORS["blue"]),
+        (control_temperature_label, units.temperature_from_k(frame["tank_temperature_k"]), _COLORS["blue"]),
         ("负载实体温度", units.temperature_from_k(frame["load_temperature_k"]), _COLORS["light_blue"]),
         ("蒸发器最低壁温", units.temperature_from_k(frame["evaporator_wall_min_k"]), _COLORS["red"]),
     )

@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import asdict
 from datetime import datetime, timezone
 from hashlib import sha256
+from html import escape
+from importlib import metadata
+import platform
 from uuid import uuid4
 
 import pandas as pd
@@ -29,6 +32,12 @@ from liquid_cooling_sim.charts import (
     zone_inventory_figure,
 )
 from liquid_cooling_sim.config import ScenarioId, SimulationConfig, default_config
+from liquid_cooling_sim.dashboard import OverviewSnapshot, build_overview_snapshot
+from liquid_cooling_sim.dashboard_charts import (
+    overview_key_curve_figure,
+    refrigerant_loop_snapshot_figure,
+    system_architecture_figure,
+)
 from liquid_cooling_sim.display_units import (
     DENSITY_UNIT_OPTIONS,
     ENTHALPY_UNIT_OPTIONS,
@@ -74,6 +83,7 @@ from liquid_cooling_sim.ui import (
     precision_option_for,
     scenario_display_name,
 )
+from liquid_cooling_sim.web_theme import COMPATIBILITY_RADIO_KEY, DASHBOARD_CSS
 
 
 DISCLAIMER = "未经实测标定，仅用于趋势与控制研究；不作为厂家选型、性能承诺或安全认证依据。"
@@ -93,12 +103,44 @@ _DISPLAY_UNIT_DEFAULTS = {
     "display_mass_flow_unit": "kg/s",
 }
 
+_DASHBOARD_ROUTE_KEY = "dashboard_route"
+_OVERVIEW_ROUTE = "概览"
+_LEGACY_PAGE_OPTIONS = ["基础参数", "六场景动态仿真", "求解诊断", "解读报告"]
+_SCENARIO_RESULT_ROUTES = {"六场景动态仿真", "时序曲线", "云图总览", "点位数据"}
+_DIAGNOSTIC_ROUTES = {"求解诊断", "事件日志", "诊断信息"}
+
+
+def _package_version(distribution: str, fallback: str = "unknown") -> str:
+    try:
+        return metadata.version(distribution)
+    except metadata.PackageNotFoundError:
+        return fallback
+
+
+def _set_dashboard_route(route: str) -> None:
+    st.session_state[_DASHBOARD_ROUTE_KEY] = route
+
+
+def _sync_compatibility_route() -> None:
+    st.session_state[_DASHBOARD_ROUTE_KEY] = st.session_state[COMPATIBILITY_RADIO_KEY]
+
+
+def _selected_scenario_id() -> ScenarioId:
+    value = st.session_state.get("selected_scenario_id", ScenarioId.STARTUP_COOLDOWN)
+    try:
+        return ScenarioId(value)
+    except (TypeError, ValueError):
+        return ScenarioId.STARTUP_COOLDOWN
+
 
 st.set_page_config(
     page_title="液冷系统控制导向动态仿真原型",
-    page_icon="💧",
+    page_icon=":material/ac_unit:",
     layout="wide",
+    initial_sidebar_state="expanded",
 )
+
+st.markdown(DASHBOARD_CSS, unsafe_allow_html=True)
 
 
 @st.cache_data(show_spinner=False, max_entries=48)
@@ -638,78 +680,21 @@ def _run_batch(config: SimulationConfig, scenario_id: ScenarioId) -> ScenarioBat
     return ScenarioBatchResult(scenario_id, runs, pd.DataFrame(rows), specs_by_label)
 
 
-def _show_run(
-    label: str,
-    result: SimulationResult,
-    config: SimulationConfig,
+def _render_cloud_result_section(
+    frame: pd.DataFrame,
     units: DisplayUnits,
-    scenario_id: ScenarioId,
-    event_time_s: float | None,
+    config: SimulationConfig,
+    *,
+    incomplete: bool,
 ) -> None:
-    frame = result.time_series
-    assessment = assess_result(
-        result,
-        config,
-        scenario_id,
-        event_time_s=event_time_s,
-    )
-    _render_run_assessment(assessment)
-    if frame.empty:
-        st.error(f"{label} 未生成有效时序：{result.diagnostics.message}")
-        return
-    incomplete = result_is_incomplete(result)
-    if incomplete:
-        end_time_s = float(frame["time_s"].iloc[-1])
-        displayed_end_time = float(units.time_from_s(end_time_s))
-        displayed_request_time = float(units.time_from_s(config.solver.duration_s))
-        st.error(
-            f"{label}：未完成（仅部分轨迹诊断）。最后记录 "
-            f"{displayed_end_time:.3f} {units.time} / 请求 "
-            f"{displayed_request_time:.3f} {units.time}。"
-            f"诊断：{result.diagnostics.message}"
-        )
-        st.subheader("部分轨迹诊断图（非完整结果）")
-    else:
-        metrics = st.columns(5)
-        freeze_margin = float(
-            units.temperature_delta_from_k(frame["freeze_margin_k"].min())
-        )
-        high_pressure = float(units.pressure_from_pa(frame["high_pressure_pa"].max()))
-        metrics[0].metric(
-            "最低冻结裕量",
-            f"{freeze_margin:.2f} {units.temperature_delta_label}",
-        )
-        metrics[1].metric("最高高压", f"{high_pressure:.3f} {units.pressure}")
-        metrics[2].metric(
-            "质量漂移",
-            f"{100*result.diagnostics.mass_drift_fraction:.4f} %",
-        )
-        metrics[3].metric(
-            "能量残差",
-            f"{100*result.diagnostics.energy_residual_fraction:.3f} %",
-        )
-        metrics[4].metric("求解器", result.diagnostics.method)
-    if bool(result.summary.get("model_state_limit_active", False)):
-        completion_text = "已到达请求终点，但" if not incomplete else "未到达请求终点，且"
-        st.warning(
-            f"{label} {completion_text}冷媒过热/过冷状态触发了缩减模型或物性域限幅。"
-            "限幅后的阶段只可用于定性趋势；请在事件和解读报告中查看触发值，并为当前冷媒"
-            "重新标定充注量、EEV、压缩机、压力阈值与换热器 UA。"
-        )
     cloud_figures = [
-        thermal_state_cloud_figure(frame, units),
+        thermal_state_cloud_figure(frame, units, config),
         refrigerant_pressure_cloud_figure(frame, units),
         actuator_state_cloud_figure(frame, units),
         empirical_zone_cloud_figure(frame, units),
     ]
-    figures = [
-        temperature_figure(frame, config, units),
-        pressure_figure(frame, units),
-        flow_actuator_figure(frame, units),
-        zone_inventory_figure(frame, units),
-    ]
     if incomplete:
-        for figure in [*cloud_figures, *figures]:
+        for figure in cloud_figures:
             figure.update_layout(title=f"部分轨迹诊断：{figure.layout.title.text}")
     st.subheader("数据云图")
     st.caption(
@@ -724,6 +709,26 @@ def _show_run(
     cloud_right.plotly_chart(cloud_figures[1], width="stretch")
     cloud_left.plotly_chart(cloud_figures[2], width="stretch")
     cloud_right.plotly_chart(cloud_figures[3], width="stretch")
+
+
+def _render_timeseries_result_section(
+    frame: pd.DataFrame,
+    config: SimulationConfig,
+    units: DisplayUnits,
+    scenario_id: ScenarioId,
+    event_time_s: float | None,
+    *,
+    incomplete: bool,
+) -> None:
+    figures = [
+        temperature_figure(frame, config, units),
+        pressure_figure(frame, units),
+        flow_actuator_figure(frame, units),
+        zone_inventory_figure(frame, units),
+    ]
+    if incomplete:
+        for figure in figures:
+            figure.update_layout(title=f"部分轨迹诊断：{figure.layout.title.text}")
     st.subheader("详细时序曲线")
     left, right = st.columns(2)
     left.plotly_chart(figures[0], width="stretch")
@@ -746,6 +751,14 @@ def _show_run(
             )
         else:
             st.info("该结果缺少闭环响应证据字段；请用当前版本重新运行负载突变场景。")
+
+
+def _render_cycle_point_result_section(
+    frame: pd.DataFrame,
+    units: DisplayUnits,
+    *,
+    incomplete: bool,
+) -> None:
     st.markdown("#### 制冷循环点位分析")
     st.caption(
         "以下为冷媒集总状态点，不是管壁温度、传感器实测值或 CFD 空间场。"
@@ -844,25 +857,25 @@ def _show_run(
         st.info("该结果生成于制冷循环点位字段升级前，请重新运行该工况以生成点位曲线。")
     with st.expander("过热度、过冷度与锁定状态"):
         detail_columns = [
-                "time_s",
-                "superheat_k",
-                "subcool_k",
-                *(
-                    [
-                        "eev_superheat_setpoint_k",
-                        "eev_target_opening",
-                        "eev_opening",
-                        "eev_low_superheat_override_active",
-                        "eev_control_mode",
-                    ]
-                    if "eev_control_mode" in frame
-                    else []
-                ),
-                "compressor_request",
-                "compressor_running",
-                "compressor_request_blocked",
-                "compressor_lockout_remaining_s",
-                "alarms",
+            "time_s",
+            "superheat_k",
+            "subcool_k",
+            *(
+                [
+                    "eev_superheat_setpoint_k",
+                    "eev_target_opening",
+                    "eev_opening",
+                    "eev_low_superheat_override_active",
+                    "eev_control_mode",
+                ]
+                if "eev_control_mode" in frame
+                else []
+            ),
+            "compressor_request",
+            "compressor_running",
+            "compressor_request_blocked",
+            "compressor_lockout_remaining_s",
+            "alarms",
         ]
         table = frame[detail_columns].copy()
         table["time_s"] = units.time_from_s(table["time_s"])
@@ -897,6 +910,83 @@ def _show_run(
         st.dataframe(table, width="stretch", hide_index=True)
 
 
+def _show_run(
+    label: str,
+    result: SimulationResult,
+    config: SimulationConfig,
+    units: DisplayUnits,
+    scenario_id: ScenarioId,
+    event_time_s: float | None,
+    *,
+    view: str = "all",
+) -> None:
+    if view not in {"all", "timeseries", "cloud", "points"}:
+        raise ValueError(f"unknown result view: {view}")
+    frame = result.time_series
+    assessment = assess_result(
+        result,
+        config,
+        scenario_id,
+        event_time_s=event_time_s,
+    )
+    _render_run_assessment(assessment)
+    if frame.empty:
+        st.error(f"{label} 未生成有效时序：{result.diagnostics.message}")
+        return
+    incomplete = result_is_incomplete(result)
+    if incomplete:
+        end_time_s = float(frame["time_s"].iloc[-1])
+        displayed_end_time = float(units.time_from_s(end_time_s))
+        displayed_request_time = float(units.time_from_s(config.solver.duration_s))
+        st.error(
+            f"{label}：未完成（仅部分轨迹诊断）。最后记录 "
+            f"{displayed_end_time:.3f} {units.time} / 请求 "
+            f"{displayed_request_time:.3f} {units.time}。"
+            f"诊断：{result.diagnostics.message}"
+        )
+        st.subheader("部分轨迹诊断图（非完整结果）")
+    else:
+        metrics = st.columns(5)
+        freeze_margin = float(
+            units.temperature_delta_from_k(frame["freeze_margin_k"].min())
+        )
+        high_pressure = float(units.pressure_from_pa(frame["high_pressure_pa"].max()))
+        metrics[0].metric(
+            "最低冻结裕量",
+            f"{freeze_margin:.2f} {units.temperature_delta_label}",
+        )
+        metrics[1].metric("最高高压", f"{high_pressure:.3f} {units.pressure}")
+        metrics[2].metric(
+            "质量漂移",
+            f"{100*result.diagnostics.mass_drift_fraction:.4f} %",
+        )
+        metrics[3].metric(
+            "能量残差",
+            f"{100*result.diagnostics.energy_residual_fraction:.3f} %",
+        )
+        metrics[4].metric("求解器", result.diagnostics.method)
+    if bool(result.summary.get("model_state_limit_active", False)):
+        completion_text = "已到达请求终点，但" if not incomplete else "未到达请求终点，且"
+        st.warning(
+            f"{label} {completion_text}冷媒过热/过冷状态触发了缩减模型或物性域限幅。"
+            "限幅后的阶段只可用于定性趋势；请在事件和解读报告中查看触发值，并为当前冷媒"
+            "重新标定充注量、EEV、压缩机、压力阈值与换热器 UA。"
+        )
+    if view in {"all", "cloud"}:
+        _render_cloud_result_section(frame, units, config, incomplete=incomplete)
+    if view in {"all", "timeseries"}:
+        _render_timeseries_result_section(
+            frame,
+            config,
+            units,
+            scenario_id,
+            event_time_s,
+            incomplete=incomplete,
+        )
+    if view in {"all", "points"}:
+        _render_cycle_point_result_section(frame, units, incomplete=incomplete)
+
+
 def _parameter_page(config: SimulationConfig) -> None:
     if st.session_state.get(_COOLANT_CONFIRMATION_RESET_KEY, False):
         st.session_state[_COOLANT_CONFIRMATION_KEY] = False
@@ -908,14 +998,46 @@ def _parameter_page(config: SimulationConfig) -> None:
     )
     _whole_system_preset_controls(config)
     with st.form("parameters"):
+        st.markdown("##### 液体回路拓扑")
+        topology_col, tank_col, direct_col = st.columns(3)
+        topology_options = ("混合水箱参与循环", "水箱旁通直通循环")
+        topology = topology_col.selectbox(
+            "循环结构",
+            topology_options,
+            index=0 if config.tank.in_loop else 1,
+            help=(
+                "参与循环时，混合水箱容积和水箱—环境 UA 进入能量平衡；"
+                "旁通时，改用管路、冷板和蒸发器液侧的等效液体容积。"
+            ),
+        )
+        tank_in_loop = topology == topology_options[0]
+        tank_l = tank_col.number_input(
+            "缓冲水箱 / L",
+            value=config.tank.volume_m3 * 1000.0,
+            help="仅在“混合水箱参与循环”状态下作为有效液体热容。",
+        )
+        direct_loop_volume_l = direct_col.number_input(
+            "直通回路等效液体容积 / L",
+            value=config.tank.direct_loop_volume_m3 * 1000.0,
+            help=(
+                "水箱旁通后仍留在管路、冷板和蒸发器液侧内的总液体库存；"
+                "它必须大于零，不能用零容积代替。"
+            ),
+        )
+        if tank_in_loop:
+            st.caption(
+                f"已保存配置：混合水箱 {tank_l:g} L；提交后直通等效容积不参与计算。"
+            )
+        else:
+            st.caption(
+                f"已保存配置：水箱旁通，直通回路等效液体容积 {direct_loop_volume_l:g} L；"
+                "提交后水箱环境换热不参与计算。"
+            )
+
         c1, c2, c3 = st.columns(3)
         load_kw = c1.number_input(
             "名义热负载输入 / kW",
             value=config.load.rated_power_w / 1000.0,
-        )
-        tank_l = c1.number_input(
-            "缓冲水箱 / L",
-            value=config.tank.volume_m3 * 1000.0,
         )
         flow_l_min = c1.number_input(
             "标称循环流量 / L/min",
@@ -1343,7 +1465,9 @@ def _parameter_page(config: SimulationConfig) -> None:
     if submitted:
         values = {
             "load_kw": load_kw,
+            "tank_in_loop": tank_in_loop,
             "tank_l": tank_l,
+            "direct_loop_volume_l": direct_loop_volume_l,
             "flow_l_min": flow_l_min,
             "setpoint_c": setpoint_c,
             "initial_c": initial_c,
@@ -1495,7 +1619,11 @@ def _scenario_page(config: SimulationConfig) -> None:
             "短工况使用中点。报告先验证 30 s 闭环基线和阶跃时压缩机在线状态，再用末端 60 s "
             "检查负载温升、热量去向、储热、执行器和冷媒库存是否真正达到新稳态。"
         ),
-        ScenarioId.TANK_SWEEP: "比较标称水箱容积的 0.5×、1×、2×、4×。",
+        ScenarioId.TANK_SWEEP: (
+            "比较标称水箱容积的 0.5×、1×、2×、4×。"
+            if config.tank.in_loop
+            else "水箱已旁通：比较直通回路等效液体容积的 0.5×、1×、2×、4×。"
+        ),
         ScenarioId.COMPRESSOR_LOCKOUT: (
             "比较最小开停时间的 0.5×、1×、2×。本场景为隔离验证锁定逻辑，向同一状态机注入明确标记的方波启停请求；"
             "温度 PID 仍计算热力执行器，安全保护仍拥有最终否决权。请对照请求、实际状态与锁定剩余时间，"
@@ -1595,50 +1723,132 @@ def _scenario_page(config: SimulationConfig) -> None:
     )
 
 
-def _diagnostics_page(config: SimulationConfig, units: DisplayUnits) -> None:
-    st.header("求解诊断与导出")
+def _result_view_page(config: SimulationConfig, route: str) -> None:
+    view_by_route = {
+        "时序曲线": "timeseries",
+        "云图总览": "cloud",
+        "点位数据": "points",
+    }
+    descriptions = {
+        "时序曲线": "查看温度、压力、流量、执行器与冷媒库存随时间的动态响应。",
+        "云图总览": "集中查看温度、压力、执行器与经验区段的离散时间—变量云图。",
+        "点位数据": "查看 P1–P4 制冷循环状态、部件进出口、冷媒质量流量与节流后干度。",
+    }
+    try:
+        view = view_by_route[route]
+    except KeyError as exc:
+        raise ValueError(f"unknown result route: {route}") from exc
+
+    st.header(route)
+    st.caption(descriptions[route])
+    units = _result_unit_controls()
     batch = st.session_state.get("last_batch")
     if batch is None:
-        st.info("请先在“六场景动态仿真”页面运行一个场景。")
+        st.info("尚无仿真结果。请先在“场景选择”中运行一个场景。")
+        return
+    batch_config = _batch_base_config(batch)
+    if batch_config is None:
+        st.error("该批次缺少可复现配置或场景元数据，请重新运行所选场景。")
+        return
+    _render_batch_identity(batch, batch_config)
+    if _batch_uses_older_config(config):
+        st.warning("当前表单参数已修改；以下结果仍基于最近一次仿真批次，不会自动重算。")
+    st.subheader("KPI 对比")
+    st.dataframe(
+        display_comparison_table(batch.comparison, units),
+        width="stretch",
+        hide_index=True,
+    )
+    labels = list(batch.runs)
+    preferred_label = st.session_state.get("last_selected_case")
+    default_index = labels.index(preferred_label) if preferred_label in labels else 0
+    label = st.selectbox(
+        "查看工况",
+        labels,
+        index=default_index,
+        key="result_case",
+    )
+    st.session_state.last_selected_case = label
+    spec = batch.specs[label]
+    result = batch.runs[label]
+    effective_config = build_effective_config(batch_config, spec)
+    _show_run(
+        label,
+        result,
+        effective_config,
+        units,
+        batch.scenario_id,
+        resolved_result_event_time_s(result, spec),
+        view=view,
+    )
+
+
+def _diagnostics_page(
+    config: SimulationConfig,
+    units: DisplayUnits,
+    *,
+    view: str = "all",
+    heading: str = "求解诊断与导出",
+) -> None:
+    if view not in {"all", "events", "diagnostics"}:
+        raise ValueError(f"unknown diagnostic view: {view}")
+    st.header(heading)
+    batch = st.session_state.get("last_batch")
+    if batch is None:
+        st.info("请先在“场景选择”中运行一个场景。")
         return
     archive_config = _batch_base_config(batch)
     if archive_config is None:
         st.error("该批次缺少可复现配置或场景元数据，请重新运行所选场景后再导出。")
         return
     _render_batch_identity(batch, archive_config)
-    rows = []
-    for label, result in batch.runs.items():
-        diagnostics = asdict(result.diagnostics)
-        diagnostics[f"runtime/{units.time}"] = float(
-            units.time_from_s(diagnostics.pop("runtime_s"))
+    if view in {"all", "diagnostics"}:
+        st.subheader("求解器与守恒诊断")
+        rows = []
+        for label, result in batch.runs.items():
+            diagnostics = asdict(result.diagnostics)
+            diagnostics[f"runtime/{units.time}"] = float(
+                units.time_from_s(diagnostics.pop("runtime_s"))
+            )
+            rows.append({"工况": label, **diagnostics})
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    if view in {"all", "events"}:
+        st.subheader("离散事件时间线")
+        labels = list(batch.runs)
+        preferred_label = st.session_state.get("last_selected_case")
+        default_index = labels.index(preferred_label) if preferred_label in labels else 0
+        label = st.selectbox(
+            "事件时间线工况",
+            labels,
+            index=default_index,
+            key="result_case",
         )
-        rows.append({"工况": label, **diagnostics})
-    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-    label = st.selectbox("事件时间线工况", list(batch.runs), key="diagnostic_case")
-    result = batch.runs[label]
-    events = pd.DataFrame([asdict(item) for item in result.events])
-    if events.empty:
-        st.caption("该工况没有离散事件。")
-    else:
-        events["time_s"] = units.time_from_s(events["time_s"])
-        events = events.rename(columns={"time_s": f"time/{units.time}"})
-        st.dataframe(events, width="stretch", hide_index=True)
-    archive = build_result_archive(
-        archive_config,
-        batch,
-        batch_metadata=st.session_state.get("last_batch_metadata"),
-    )
-    st.download_button(
-        "下载完整结果 ZIP",
-        data=archive,
-        file_name=f"liquid_cooling_{batch.scenario_id.value}.zip",
-        mime="application/zip",
-        type="primary",
-    )
-    st.caption(
-        "ZIP 包含配置 JSON、原始时序 CSV、KPI 对比、事件和求解诊断；"
-        "导出保持原始数据口径，不受页面显示单位切换影响。"
-    )
+        st.session_state.last_selected_case = label
+        result = batch.runs[label]
+        events = pd.DataFrame([asdict(item) for item in result.events])
+        if events.empty:
+            st.caption("该工况没有离散事件。")
+        else:
+            events["time_s"] = units.time_from_s(events["time_s"])
+            events = events.rename(columns={"time_s": f"time/{units.time}"})
+            st.dataframe(events, width="stretch", hide_index=True)
+    if view in {"all", "diagnostics"}:
+        archive = build_result_archive(
+            archive_config,
+            batch,
+            batch_metadata=st.session_state.get("last_batch_metadata"),
+        )
+        st.download_button(
+            "下载完整结果 ZIP",
+            data=archive,
+            file_name=f"liquid_cooling_{batch.scenario_id.value}.zip",
+            mime="application/zip",
+            type="primary",
+        )
+        st.caption(
+            "ZIP 包含配置 JSON、原始时序 CSV、KPI 对比、事件和求解诊断；"
+            "导出保持原始数据口径，不受页面显示单位切换影响。"
+        )
 
 
 def _report_page(config: SimulationConfig) -> None:
@@ -1714,8 +1924,11 @@ def _report_page(config: SimulationConfig) -> None:
             st.info(implication)
 
     if not result.time_series.empty:
+        report_control_node = (
+            "水箱" if effective_config.tank.in_loop else "回路供液控制节点"
+        )
         st.markdown(
-            "**温度证据。** 下图用于核对水箱、负载与蒸发器经验分区壁温的时间响应；"
+            f"**温度证据。** 下图用于核对{report_control_node}、负载与蒸发器经验分区壁温的时间响应；"
             "设定值和冻结点来自该批次保存的有效配置。"
         )
         st.plotly_chart(
@@ -1823,63 +2036,517 @@ def _report_page(config: SimulationConfig) -> None:
     st.caption(DISCLAIMER)
 
 
-st.title("液冷系统控制导向动态仿真原型")
-st.warning(DISCLAIMER)
+_LEVEL_BADGE = {
+    "within": ("green", ":material/check_circle:"),
+    "attention": ("orange", ":material/warning:"),
+    "risk": ("red", ":material/error:"),
+    "incomplete": ("yellow", ":material/pending:"),
+    "unassessed": ("gray", ":material/help:"),
+}
+
+
+def _dashboard_snapshot(config: SimulationConfig) -> tuple[OverviewSnapshot, SimulationConfig]:
+    stored_batch = st.session_state.get("last_batch")
+    batch = stored_batch if isinstance(stored_batch, ScenarioBatchResult) else None
+    snapshot_config = config
+    if batch is not None:
+        archived = _batch_base_config(batch)
+        if archived is not None:
+            snapshot_config = archived
+    selected_label = st.session_state.get("last_selected_case")
+    if batch is None or selected_label not in batch.runs:
+        selected_label = None
+    snapshot = build_overview_snapshot(
+        snapshot_config,
+        batch,
+        selected_label=selected_label,
+        selected_scenario_id=_selected_scenario_id(),
+        display_units=_session_display_units(),
+    )
+    return snapshot, snapshot_config
+
+
+def _run_from_toolbar(config: SimulationConfig) -> None:
+    scenario_id = _selected_scenario_id()
+    with st.spinner("正在执行分段刚性积分与离散控制……"):
+        batch = _run_batch(config, scenario_id)
+    st.session_state.last_batch = batch
+    st.session_state.last_batch_config_json = config.model_dump_json()
+    _record_batch_identity(config, scenario_id)
+    st.rerun()
+
+
+def _render_topbar(config: SimulationConfig) -> None:
+    batch = st.session_state.get("last_batch")
+    metadata_record = st.session_state.get("last_batch_metadata", {})
+    batch_id = metadata_record.get("run_id", "未运行")
+    version = _package_version("liquid-cooling-dynamic-sim", "0.1.0")
+    with st.container(key="dashboard_topbar"):
+        version_col, spacer, batch_col, export_col, run_col, settings_col = st.columns(
+            [1.15, 4.3, 1.75, 1.35, 1.2, 0.45],
+            vertical_alignment="center",
+        )
+        with version_col:
+            st.badge(f"研发版  v{version}", color="gray")
+        with spacer:
+            st.caption("控制导向 · 混合动态模型")
+        with batch_col:
+            st.markdown(f"<span class='lc-batch-id'>批次ID：{escape(str(batch_id))}</span>", unsafe_allow_html=True)
+        with export_col:
+            with st.popover(
+                "导出报告",
+                icon=":material/file_export:",
+                width="stretch",
+            ):
+                matched = match_preset(config)
+                stem = matched.id.value if matched is not None else "custom"
+                st.download_button(
+                    "导出配置 JSON",
+                    data=config.model_dump_json(indent=2).encode("utf-8"),
+                    file_name=f"liquid_cooling_{stem}_config_v1.json",
+                    mime="application/json",
+                    width="stretch",
+                )
+                if batch is None:
+                    st.caption("运行后可导出完整结果 ZIP。")
+                else:
+                    archive_config = _batch_base_config(batch)
+                    if archive_config is None:
+                        st.warning("最近批次缺少复现配置，请重新运行后导出。")
+                    else:
+                        archive = build_result_archive(
+                            archive_config,
+                            batch,
+                            batch_metadata=metadata_record,
+                        )
+                        st.download_button(
+                            "完整结果 ZIP",
+                            data=archive,
+                            file_name=f"liquid_cooling_{batch.scenario_id.value}.zip",
+                            mime="application/zip",
+                            width="stretch",
+                        )
+                st.caption("解读报告可在左侧“报告与导出”页面生成。")
+        with run_col:
+            if st.button(
+                "运行仿真",
+                key="toolbar_run_simulation",
+                type="primary",
+                icon=":material/play_circle:",
+                disabled=not config.protection.enabled,
+                width="stretch",
+                help=(
+                    "保护禁用时请到场景页明确确认风险后运行。"
+                    if not config.protection.enabled
+                    else "运行当前选中的场景"
+                ),
+            ):
+                _run_from_toolbar(config)
+        with settings_col:
+            st.button(
+                "设置",
+                key="toolbar_settings",
+                icon=":material/settings:",
+                on_click=_set_dashboard_route,
+                args=("基础参数",),
+                width="stretch",
+                help="打开系统配置",
+            )
+
+
+def _sidebar_nav_button(label: str, route: str, icon: str, current_route: str) -> None:
+    st.button(
+        label,
+        key=f"nav_{route}",
+        icon=icon,
+        type="primary" if current_route == route else "tertiary",
+        on_click=_set_dashboard_route,
+        args=(route,),
+        width="stretch",
+    )
+
+
+def _render_config_transfer(config: SimulationConfig) -> None:
+    uploaded = st.file_uploader("导入配置 JSON", type=["json"])
+    if uploaded is not None and st.button("应用导入配置", width="stretch"):
+        try:
+            imported = SimulationConfig.model_validate_json(
+                uploaded.getvalue().decode("utf-8")
+            )
+        except (UnicodeDecodeError, ValidationError, ValueError) as exc:
+            st.error(f"导入失败：{exc}")
+        else:
+            imported_preset = match_preset(imported)
+            if imported_preset is not None:
+                st.session_state[_PRESET_SELECTOR_KEY] = imported_preset.id.value
+            st.session_state.pop(_PARAMETER_APPLY_FEEDBACK_KEY, None)
+            st.session_state[_IMPORT_CONFIG_FEEDBACK_KEY] = (
+                "判定：配置校验通过并已导入。"
+                + (
+                    f"完整匹配 {imported_preset.label}。"
+                    if imported_preset is not None
+                    else "当前识别为自定义配置。"
+                )
+            )
+            _store_config(imported)
+            st.rerun()
+    import_feedback = st.session_state.pop(_IMPORT_CONFIG_FEEDBACK_KEY, None)
+    if import_feedback:
+        st.success(import_feedback)
+
+
+def _render_sidebar(
+    config: SimulationConfig,
+    snapshot: OverviewSnapshot,
+    current_route: str,
+    *,
+    status_config: SimulationConfig | None = None,
+) -> None:
+    # Navigation and configuration transfer follow the editable form config,
+    # while every value labelled as a run status must follow the archived
+    # configuration that produced the displayed batch.
+    status_config = status_config or config
+    with st.sidebar.container(key="sidebar_brand"):
+        st.markdown("## :material/ac_unit: 液冷系统动态仿真网页工具")
+    with st.sidebar.container(key="dashboard_nav"):
+        _sidebar_nav_button("概览", _OVERVIEW_ROUTE, ":material/dashboard:", current_route)
+        with st.expander(
+            "系统配置",
+            expanded=current_route in {"基础参数", "控制参数"},
+            icon=":material/account_tree:",
+        ):
+            _sidebar_nav_button(
+                "整机参数", "基础参数", ":material/tune:", current_route
+            )
+            with st.expander("配置导入/导出", icon=":material/upload_file:"):
+                _render_config_transfer(config)
+        _sidebar_nav_button(
+            "控制参数", "控制参数", ":material/speed:", current_route
+        )
+        _sidebar_nav_button(
+            "场景选择",
+            "六场景动态仿真",
+            ":material/science:",
+            current_route,
+        )
+        with st.expander(
+            "运行与结果",
+            expanded=(
+                current_route == _OVERVIEW_ROUTE
+                or current_route in _SCENARIO_RESULT_ROUTES
+                or current_route in _DIAGNOSTIC_ROUTES
+            ),
+            icon=":material/monitoring:",
+        ):
+            for label, icon in (
+                ("时序曲线", ":material/show_chart:"),
+                ("云图总览", ":material/grid_view:"),
+                ("点位数据", ":material/data_object:"),
+                ("事件日志", ":material/event_note:"),
+                ("诊断信息", ":material/troubleshoot:"),
+            ):
+                _sidebar_nav_button(label, label, icon, current_route)
+        _sidebar_nav_button(
+            "报告与导出",
+            "解读报告",
+            ":material/description:",
+            current_route,
+        )
+
+    with st.sidebar.container(border=True, key="sidebar_run_status"):
+        st.markdown("##### 运行状态")
+        color, icon = _LEVEL_BADGE[snapshot.run_status.level]
+        st.badge(snapshot.run_status.label, color=color, icon=icon)
+        status_rows = (
+            ("求解器", snapshot.run_status.solver),
+            ("精度档", snapshot.fields[-1].display_value),
+            ("仿真时长", f"{snapshot.run_status.requested_duration_s:g} s"),
+            ("控制周期", f"{status_config.controller.control_period_s:g} s"),
+            (
+                "当前时间",
+                (
+                    f"{snapshot.run_status.latest_time_s:g} s"
+                    if snapshot.run_status.latest_time_s is not None
+                    else "--"
+                ),
+            ),
+        )
+        for label, value in status_rows:
+            st.markdown(
+                "<div class='lc-sidebar-row'>"
+                f"<span>{escape(label)}</span><strong>{escape(str(value))}</strong>"
+                "</div>",
+                unsafe_allow_html=True,
+            )
+
+    with st.sidebar.container(border=True, key="sidebar_protection_status"):
+        st.markdown("##### :material/shield: 保护状态")
+        if status_config.protection.enabled:
+            st.success("全部保护已启用", icon=":material/verified_user:")
+        else:
+            st.error("最终保护否决已禁用", icon=":material/gpp_bad:")
+
+
+def _overview_summary_html(snapshot: OverviewSnapshot) -> str:
+    items = []
+    for field in snapshot.fields:
+        unit = f" <small>{escape(field.unit)}</small>" if field.unit else ""
+        items.append(
+            f"<section class='lc-overview-item' aria-label='{escape(field.label)}'>"
+            f"<div class='lc-overview-label'>{escape(field.label)}</div>"
+            f"<div class='lc-overview-value' title='{escape(str(field.raw_value))}'>"
+            f"{escape(field.display_value)}{unit}</div>"
+            f"<div class='lc-overview-detail'>{escape(field.detail)}</div>"
+            "</section>"
+        )
+    return "<div class='lc-overview-grid'>" + "".join(items) + "</div>"
+
+
+def _render_protection_card(snapshot: OverviewSnapshot) -> None:
+    st.markdown("#### 保护状态")
+    for item in snapshot.protections:
+        with st.container(
+            key=f"protection_row_{item.key}",
+            horizontal=True,
+            horizontal_alignment="distribute",
+            vertical_alignment="center",
+        ):
+            st.caption(item.label)
+            color, icon = _LEVEL_BADGE[item.level]
+            st.badge(item.status, color=color, icon=icon, help=item.detail or None)
+    st.divider()
+    st.caption("最终结论")
+    color, icon = _LEVEL_BADGE[snapshot.run_status.level]
+    st.badge(
+        snapshot.run_status.conclusion,
+        color=color,
+        icon=icon,
+        help="仅为当前仿真证据判定，不是安全认证。",
+    )
+
+
+def _render_overview_page(
+    config: SimulationConfig,
+    snapshot: OverviewSnapshot,
+    snapshot_config: SimulationConfig,
+) -> None:
+    with st.container(key="overview_heading"):
+        st.header("概览")
+    st.markdown(_overview_summary_html(snapshot), unsafe_allow_html=True)
+    if _batch_uses_older_config(config):
+        st.warning("当前表单参数已修改；概览中的结果仍来自最近一次仿真批次，不会自动重算。")
+
+    batch = st.session_state.get("last_batch")
+    result = (
+        batch.runs.get(snapshot.result_label)
+        if batch is not None and snapshot.result_label is not None
+        else None
+    )
+    effective_config = snapshot_config
+    if batch is not None and snapshot.result_label is not None:
+        spec = batch.specs.get(snapshot.result_label)
+        if spec is not None:
+            effective_config = build_effective_config(snapshot_config, spec)
+
+    middle = st.container(key="overview_middle").columns(
+        [1.58, 1.0, 0.94], gap="small", vertical_alignment="top"
+    )
+    with middle[0]:
+        with st.container(border=True, key="overview_architecture"):
+            st.markdown("#### 系统结构与控制层级")
+            architecture = system_architecture_figure(effective_config)
+            architecture.update_layout(height=300)
+            st.plotly_chart(
+                architecture,
+                config={"displayModeBar": False, "responsive": True},
+                width="stretch",
+            )
+    with middle[1]:
+        with st.container(border=True, key="overview_key_status"):
+            st.markdown("#### 关键状态（最近保存样本）")
+            status_frame = pd.DataFrame(
+                {
+                    "参数": [item.label for item in snapshot.key_statuses],
+                    "当前值": [
+                        (
+                            f"{item.display_value} {item.unit}".strip()
+                            if item.display_value != "--"
+                            else "--"
+                        )
+                        for item in snapshot.key_statuses
+                    ],
+                    "最近趋势": [list(item.trend) for item in snapshot.key_statuses],
+                }
+            )
+            st.dataframe(
+                status_frame,
+                hide_index=True,
+                width="stretch",
+                height=286,
+                row_height=24,
+                column_config={
+                    "参数": st.column_config.TextColumn(width=126),
+                    "当前值": st.column_config.TextColumn(width=78),
+                    "最近趋势": st.column_config.LineChartColumn(
+                        width=92, color="#1769e0"
+                    ),
+                },
+            )
+    with middle[2]:
+        with st.container(border=True, key="overview_protection"):
+            _render_protection_card(snapshot)
+
+    bottom = st.container(key="overview_bottom").columns(
+        [2.5, 1.0, 2.07], gap="small", vertical_alignment="top"
+    )
+    with bottom[0]:
+        with st.container(border=True, key="overview_key_curve"):
+            st.markdown("#### 关键曲线（主要变量）")
+            frame = result.time_series if result is not None else pd.DataFrame()
+            key_curve = overview_key_curve_figure(
+                frame,
+                effective_config,
+                _session_display_units(),
+            )
+            key_curve.update_layout(height=282)
+            st.plotly_chart(
+                key_curve,
+                config={
+                    "displayModeBar": True,
+                    "displaylogo": False,
+                    "modeBarButtonsToRemove": ["lasso2d", "select2d"],
+                    "responsive": True,
+                },
+                width="stretch",
+            )
+            if not snapshot.has_result:
+                st.caption(snapshot.empty_message)
+    with bottom[1]:
+        with st.container(border=True, key="overview_kpi"):
+            st.markdown("#### 五维 KPI")
+            for item in snapshot.kpis:
+                with st.container(border=True, key=f"overview_kpi_{item.key}"):
+                    st.metric(
+                        item.label,
+                        (
+                            f"{item.display_value} {item.unit}".strip()
+                            if item.display_value != "--"
+                            else "--"
+                        ),
+                    )
+    with bottom[2]:
+        with st.container(border=True, key="overview_refrigerant_loop"):
+            header_col, selector_col = st.columns([1.8, 1.0], vertical_alignment="center")
+            with header_col:
+                st.markdown("#### 冷媒回路云图（当前）")
+            with selector_col:
+                variable = st.selectbox(
+                    "显示变量",
+                    options=("pressure", "temperature"),
+                    format_func=lambda value: {
+                        "pressure": "压力",
+                        "temperature": "温度",
+                    }[value],
+                    key="overview_loop_variable",
+                    label_visibility="collapsed",
+                )
+            if result is None:
+                st.info("尚无结果：运行仿真后显示实际末端点位状态。")
+            else:
+                try:
+                    figure = refrigerant_loop_snapshot_figure(
+                        result.time_series,
+                        _session_display_units(),
+                        variable=variable,
+                    )
+                except ValueError as exc:
+                    st.warning(str(exc))
+                else:
+                    # The builder reserves separate title, point-label and
+                    # color-scale bands.  Do not compress it back to the old
+                    # 300 px card height or those regions overlap again.
+                    figure.update_layout(height=410)
+                    st.plotly_chart(
+                        figure,
+                        config={"displayModeBar": False, "responsive": True},
+                        width="stretch",
+                    )
+
+
+def _render_footer() -> None:
+    app_version = _package_version("liquid-cooling-dynamic-sim", "0.1.0")
+    streamlit_version = _package_version("streamlit")
+    python_version = platform.python_version()
+    st.markdown(
+        "<footer class='lc-footer'>"
+        "<span>"
+        f"软件版本：{escape(app_version)} &nbsp;|&nbsp; 说明书版本：Rev 1.0 "
+        f"&nbsp;|&nbsp; Python {escape(python_version)} &nbsp;|&nbsp; Streamlit {escape(streamlit_version)}"
+        "</span>"
+        f"<span>{escape(DISCLAIMER)}</span>"
+        "</footer>",
+        unsafe_allow_html=True,
+    )
+
+
+# Keep the historic automation contract available to AppTest and keyboard users.
+# The visible desktop navigation uses real buttons and writes ``dashboard_route``.
+with st.container(key="legacy_app_contract"):
+    st.title("液冷系统控制导向动态仿真原型")
+    st.warning(DISCLAIMER)
 
 config = _current_config()
+st.sidebar.radio(
+    "页面",
+    _LEGACY_PAGE_OPTIONS,
+    key=COMPATIBILITY_RADIO_KEY,
+    on_change=_sync_compatibility_route,
+)
+page = st.session_state.get(_DASHBOARD_ROUTE_KEY, _OVERVIEW_ROUTE)
+
+_render_topbar(config)
+snapshot, snapshot_config = _dashboard_snapshot(config)
+_render_sidebar(config, snapshot, page, status_config=snapshot_config)
+
 if not config.protection.enabled:
     st.error(
         "全局安全状态：最终保护否决已禁用。所有页面与导出结果仅用于仿真风险分析，"
         "不得据此绕过真实机组的流量、防冻或高低压保护。"
     )
-st.sidebar.header("导航与配置")
-page = st.sidebar.radio(
-    "页面",
-    ["基础参数", "六场景动态仿真", "求解诊断", "解读报告"],
-)
-uploaded = st.sidebar.file_uploader("导入配置 JSON", type=["json"])
-if uploaded is not None and st.sidebar.button("应用导入配置"):
-    try:
-        imported = SimulationConfig.model_validate_json(uploaded.getvalue().decode("utf-8"))
-    except (UnicodeDecodeError, ValidationError, ValueError) as exc:
-        st.sidebar.error(f"导入失败：{exc}")
-    else:
-        imported_preset = match_preset(imported)
-        if imported_preset is not None:
-            st.session_state[_PRESET_SELECTOR_KEY] = imported_preset.id.value
-        st.session_state.pop(_PARAMETER_APPLY_FEEDBACK_KEY, None)
-        st.session_state[_IMPORT_CONFIG_FEEDBACK_KEY] = (
-            "判定：配置校验通过并已导入。"
-            + (
-                f"完整匹配 {imported_preset.label}。"
-                if imported_preset is not None
-                else "当前识别为自定义配置。"
-            )
-        )
-        _store_config(imported)
-        st.rerun()
-import_feedback = st.session_state.pop(_IMPORT_CONFIG_FEEDBACK_KEY, None)
-if import_feedback:
-    st.sidebar.success(import_feedback)
-matched_export_preset = match_preset(config)
-export_stem = (
-    matched_export_preset.id.value
-    if matched_export_preset is not None
-    else "custom"
-)
-st.sidebar.download_button(
-    "导出配置 JSON",
-    data=config.model_dump_json(indent=2).encode("utf-8"),
-    file_name=f"liquid_cooling_{export_stem}_config_v1.json",
-    mime="application/json",
-)
-st.sidebar.caption(DISCLAIMER)
 
-if page == "基础参数":
+if page == _OVERVIEW_ROUTE:
+    _render_overview_page(config, snapshot, snapshot_config)
+    # Transitional compatibility: older automated configuration checks still
+    # exercise the original form on the default route.  It remains functional
+    # but is visually clipped; the visible form is reached from 系统配置.
+    with st.container(key="overview_compat_parameter_page"):
+        _parameter_page(config)
+elif page in {"基础参数", "控制参数"}:
     _parameter_page(config)
 elif page == "六场景动态仿真":
     _scenario_page(config)
+elif page in {"时序曲线", "云图总览", "点位数据"}:
+    _result_view_page(config, page)
 elif page == "求解诊断":
     _diagnostics_page(config, _session_display_units())
-else:
+elif page == "事件日志":
+    _diagnostics_page(
+        config,
+        _session_display_units(),
+        view="events",
+        heading=page,
+    )
+elif page == "诊断信息":
+    _diagnostics_page(
+        config,
+        _session_display_units(),
+        view="diagnostics",
+        heading=page,
+    )
+elif page == "解读报告":
     _report_page(config)
+else:
+    st.session_state[_DASHBOARD_ROUTE_KEY] = _OVERVIEW_ROUTE
+    _render_overview_page(config, snapshot, snapshot_config)
+
+_render_footer()

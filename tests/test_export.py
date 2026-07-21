@@ -99,6 +99,11 @@ class ExportTests(unittest.TestCase):
             config = json.loads(package.read("config.json"))
             self.assertEqual(config["schema_version"], 1)
             self.assertEqual(manifest["preset_id"], "default_r134a_meg40")
+            self.assertTrue(manifest["liquid_topology"]["tank_in_loop"])
+            self.assertAlmostEqual(
+                manifest["liquid_topology"]["active_coolant_volume_m3"],
+                0.020,
+            )
             archived_scenario = json.loads(package.read(f"{run_directory}/scenario.json"))
             self.assertEqual(archived_scenario, scenario.model_dump(mode="json"))
             self.assertIsNone(archived_scenario["event_time_s"])
@@ -114,6 +119,30 @@ class ExportTests(unittest.TestCase):
                 manifest["disclaimer"],
                 "未经实测标定，仅用于趋势与控制研究；不作为厂家选型、性能承诺或安全认证依据。",
             )
+
+    def test_manifest_exposes_direct_loop_topology_and_effective_volume(self) -> None:
+        config = default_config()
+        config.tank.in_loop = False
+        config.tank.direct_loop_volume_m3 = 0.002
+        batch, _ = self._sample_batch("direct")
+        batch.specs["direct"] = batch.specs["direct"].model_copy(
+            update={"tank_volume_multiplier": 2.0}
+        )
+
+        archive = build_result_archive(config, batch)
+
+        with zipfile.ZipFile(io.BytesIO(archive)) as package:
+            manifest = json.loads(package.read("manifest.json"))
+
+        self.assertFalse(manifest["liquid_topology"]["tank_in_loop"])
+        self.assertAlmostEqual(
+            manifest["liquid_topology"]["active_coolant_volume_m3"],
+            0.002,
+        )
+        effective = manifest["effective_liquid_topologies"]["direct"]
+        self.assertFalse(effective["tank_in_loop"])
+        self.assertAlmostEqual(effective["active_coolant_volume_m3"], 0.004)
+        self.assertEqual(effective["active_coolant_ambient_ua_w_k"], 0.0)
 
     def test_manifest_records_export_environment_and_installed_versions(self) -> None:
         batch, _ = self._sample_batch("metadata")

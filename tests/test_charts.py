@@ -135,6 +135,16 @@ class ChartLayoutTests(unittest.TestCase):
         self.assertLess(freeze_note.y, 0.0)
         self.assertGreaterEqual(figure.layout.margin.b, 75)
 
+    def test_temperature_chart_uses_supply_label_when_tank_is_bypassed(self) -> None:
+        config = default_config()
+        config.tank.in_loop = False
+
+        figure = temperature_figure(sample_frame(), config)
+
+        names = [trace.name for trace in figure.data]
+        self.assertIn("回路供液温度", names)
+        self.assertNotIn("水箱温度", names)
+
     def test_legends_are_anchored_above_plot_instead_of_below_chart(self) -> None:
         figures = (
             temperature_figure(sample_frame(), default_config()),

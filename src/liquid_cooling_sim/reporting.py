@@ -1351,6 +1351,8 @@ def build_technical_report(
     result = batch.runs[selected_label]
     spec = batch.specs[selected_label]
     config = build_effective_config(base_config, spec)
+    control_node_name = "水箱" if config.tank.in_loop else "回路供液"
+    control_temperature_name = f"{control_node_name}温度"
     frame = result.time_series
     incomplete = result_is_incomplete(result)
     event_time_s = resolved_result_event_time_s(result, spec)
@@ -1539,8 +1541,21 @@ def build_technical_report(
         if not config.protection.enabled
         else "保护动作以事件记录及配置延时逻辑为准，阈值进入不等同于已经跳机。"
     )
+    if config.tank.in_loop:
+        topology_summary = (
+            "液体回路拓扑：混合水箱参与循环；有效液体库存 "
+            f"{config.tank.active_volume_m3 * 1000.0:g} L；水箱环境 UA "
+            f"{config.tank.active_ambient_ua_w_k:g} W/K。"
+        )
+    else:
+        topology_summary = (
+            "液体回路拓扑：水箱旁通直通循环；有效等效液体库存 "
+            f"{config.tank.active_volume_m3 * 1000.0:g} L；"
+            "已旁通水箱的环境 UA 不参与能量边界。"
+        )
     technical_summary = (
         f"仿真内阈值判定：{verdict}。",
+        topology_summary,
         f"数值轨迹完整性：{assessment.trajectory_status}。",
         f"场景目标达成度：{assessment.goal_status}。",
         f"保护观察：{assessment.protection_status}。",
@@ -1551,7 +1566,7 @@ def build_technical_report(
             f"{displayed_request_time:.2f} {units.time}，保存 {len(frame)} 个状态样本。"
         ),
         (
-            f"水箱温度由 {start_temperature:.2f} {units.temperature} 变化到 "
+            f"{control_temperature_name}由 {start_temperature:.2f} {units.temperature} 变化到 "
             f"{end_temperature:.2f} {units.temperature}；峰值温差 "
             f"{peak_error:.2f} {units.temperature_delta_label}。"
         ),
@@ -1614,7 +1629,7 @@ def build_technical_report(
     ):
         limitations.insert(
             0,
-            "本次负载阶跃尚未通过末端新热平衡门槛；水温短时带内、峰值回落或 IAE 较小均不能单独证明持续制冷能力，也不能发布稳态 EEV 选型结论。",
+            f"本次负载阶跃尚未通过末端新热平衡门槛；{control_temperature_name}短时带内、峰值回落或 IAE 较小均不能单独证明持续制冷能力，也不能发布稳态 EEV 选型结论。",
         )
         temperature_implication = (
             "这是初始化/试验条件诊断，不是机组负载响应性能不合格；"
@@ -1622,12 +1637,12 @@ def build_technical_report(
         )
     else:
         temperature_evidence = (
-            f"水箱从 {start_temperature:.2f} 变化到 {end_temperature:.2f} "
+            f"{control_node_name}从 {start_temperature:.2f} 变化到 {end_temperature:.2f} "
             f"{units.temperature}；峰值温差为 {peak_error:.2f} "
             f"{units.temperature_delta_label}，IAE 为 {iae:.2f} {units.iae_label}。"
         )
         temperature_implication = (
-            "完整且有效的轨迹可用于比较控制参数和缓冲容积趋势。"
+            "完整且有效的轨迹可用于比较控制参数和有效液体容积趋势。"
             if not incomplete
             else "轨迹提前终止，峰值、恢复时间和 IAE 不能作为完整工况 KPI。"
         )
@@ -1760,7 +1775,7 @@ def build_technical_report(
                 "within" if trial.new_steady_state_passed else "attention"
             )
             steady_evidence = (
-                f"末端 {trial.terminal_window_duration_s:.1f} s：水箱/负载温度斜率 "
+                f"末端 {trial.terminal_window_duration_s:.1f} s：{control_node_name}/负载温度斜率 "
                 f"{trial.terminal_tank_temperature_slope_k_s * 60.0:.4f}/"
                 f"{trial.terminal_load_temperature_slope_k_s * 60.0:.4f} K/min；"
                 f"蒸发器能力/热输入比 {trial.terminal_evaporator_capacity_ratio:.1%}；"
@@ -1778,7 +1793,7 @@ def build_technical_report(
                 "末端热平衡和控制收敛均通过，可在本模型范围内称为达到新稳态。"
                 if trial.new_steady_state_passed
                 else (
-                    "水温带内或已回带只代表短时温控表现；负载实体、储热、执行器或冷媒循环"
+                    f"{control_temperature_name}带内或已回带只代表短时温控表现；负载实体、储热、执行器或冷媒循环"
                     "仍未收敛，不能证明额定持续制冷能力。"
                 )
             )
@@ -2041,7 +2056,7 @@ def build_technical_report(
     metric_definitions = (
         {
             "指标": "峰值温差",
-            "定义与口径": "事件窗口内水箱温度相对设定值的最大绝对偏差。",
+            "定义与口径": f"事件窗口内{control_temperature_name}相对设定值的最大绝对偏差。",
         },
         {
             "指标": "IAE",
@@ -2053,11 +2068,11 @@ def build_technical_report(
         },
         {
             "指标": "恢复时间",
-            "定义与口径": "这是水箱温度回带时间：有效负载阶跃必须先发生温控带外可识别偏移、随后出现峰值，并在峰后连续回到控制带 60 s；全程未越带时不定义。它不等于系统达到热平衡。",
+            "定义与口径": f"这是{control_temperature_name}回带时间：有效负载阶跃必须先发生温控带外可识别偏移、随后出现峰值，并在峰后连续回到控制带 60 s；全程未越带时不定义。它不等于系统达到热平衡。",
         },
         {
             "指标": "负载后新稳态",
-            "定义与口径": "末端连续 60 s 同时检查水箱/负载实体温度斜率与跨度、蒸发器能力/热输入、各储热功率、PID/转速/EEV 收敛、压力斜率和冷媒库存流量差；任一未通过都不能证明持续负载能力。",
+            "定义与口径": f"末端连续 60 s 同时检查{control_node_name}/负载实体温度斜率与跨度、蒸发器能力/热输入、各储热功率、PID/转速/EEV 收敛、压力斜率和冷媒库存流量差；任一未通过都不能证明持续负载能力。",
         },
         {
             "指标": "冻结裕量",
@@ -2087,6 +2102,11 @@ def build_technical_report(
         "制冷循环点位采用零容积连接，不含吸排气管热漏或换热器分布式压降；相邻接口重合属于模型定义。",
         "压缩机无冷媒流量时的吸排气状态不代表实际流动测点，页面曲线会主动断开。",
     ]
+    if not config.tank.in_loop:
+        limitations.insert(
+            0,
+            "直通回路使用单一集总等效液体节点，不包含管路分布温差、输运延迟或局部热漏。",
+        )
     if incomplete:
         limitations.insert(0, "本工况轨迹不完整，所有完整 KPI 与批次排名均不可用于最终比较。")
     if load_step_assessment is not None and not load_step_assessment.trial_valid:
@@ -2161,12 +2181,12 @@ def build_technical_report(
             )
         elif not isfinite(kpis["recovery_time_s"]):
             recommendations.append(
-                "当前窗口内尚未完成峰后连续回带 60 s；延长合理仿真时长，并比较水箱、PID 和负载敏感性。"
+                "当前窗口内尚未完成峰后连续回带 60 s；延长合理仿真时长，并比较有效液体容积、PID 和负载敏感性。"
             )
     elif load_step_assessment is None and not isfinite(kpis["recovery_time_s"]):
-        recommendations.append("当前窗口内未观察到恢复；延长合理仿真时长，并比较水箱、PID 和负载敏感性。")
+        recommendations.append("当前窗口内未观察到恢复；延长合理仿真时长，并比较有效液体容积、PID 和负载敏感性。")
     if not recommendations:
-        recommendations.append("保持当前配置作为趋势基线，并用水箱、PID、负载阶跃和低流量场景做交叉敏感性检查。")
+        recommendations.append("保持当前配置作为趋势基线，并用有效液体容积、PID、负载阶跃和低流量场景做交叉敏感性检查。")
     recommendations.append("用实测温度、流量、压力和压缩机状态数据标定后，再讨论工程接受标准。")
 
     open_questions = (

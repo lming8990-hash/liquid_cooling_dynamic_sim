@@ -139,6 +139,64 @@ class ParameterFeedbackTests(unittest.TestCase):
 
 
 class ResultUnitsAndReportPageTests(unittest.TestCase):
+    def test_sidebar_result_routes_render_only_the_selected_content_view(self) -> None:
+        config = default_config()
+        config.solver.duration_s = 2.0
+        config.solver.output_period_s = 1.0
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            return_value=synthetic_result(model_limit=True),
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = config.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.button, "运行所选场景").click().run()
+
+        expected_chart_by_route = {
+            "时序曲线": "温度响应",
+            "云图总览": "温度状态云图（离散、非空间场）",
+            "点位数据": "整机制冷循环连接点温度",
+        }
+        excluded_titles = {
+            "时序曲线": {
+                "温度状态云图（离散、非空间场）",
+                "整机制冷循环连接点温度",
+            },
+            "云图总览": {"温度响应", "整机制冷循环连接点温度"},
+            "点位数据": {"温度响应", "温度状态云图（离散、非空间场）"},
+        }
+        original_batch = app.session_state["last_batch"]
+        for route, expected_title in expected_chart_by_route.items():
+            with self.subTest(route=route):
+                by_label(app.button, route).click().run()
+                chart_titles = {
+                    json.loads(item.proto.spec)["layout"]["title"]["text"]
+                    for item in app.get("plotly_chart")
+                }
+                self.assertEqual(app.exception, [])
+                self.assertIn(route, {item.value for item in app.header})
+                self.assertIn(expected_title, chart_titles)
+                self.assertTrue(excluded_titles[route].isdisjoint(chart_titles))
+                self.assertIs(app.session_state["last_batch"], original_batch)
+
+        self.assertIn("冷媒质量流量与节流后干度", chart_titles)
+        self.assertEqual(by_label(app.selectbox, "图表参数").value, "temperature")
+
+        by_label(app.button, "事件日志").click().run()
+        event_subheaders = {item.value for item in app.subheader}
+        self.assertIn("事件日志", {item.value for item in app.header})
+        self.assertIn("离散事件时间线", event_subheaders)
+        self.assertNotIn("求解器与守恒诊断", event_subheaders)
+        self.assertIs(app.session_state["last_batch"], original_batch)
+
+        by_label(app.button, "诊断信息").click().run()
+        diagnostic_subheaders = {item.value for item in app.subheader}
+        self.assertIn("诊断信息", {item.value for item in app.header})
+        self.assertIn("求解器与守恒诊断", diagnostic_subheaders)
+        self.assertNotIn("离散事件时间线", diagnostic_subheaders)
+        self.assertIs(app.session_state["last_batch"], original_batch)
+
     def test_load_step_comparison_masks_kpis_when_trial_is_invalid(self) -> None:
         config = default_config()
         config.solver.duration_s = 2.0

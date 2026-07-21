@@ -230,7 +230,10 @@ def build_effective_config(
     effective = config.model_copy(deep=True)
     if scenario.duration_s is not None:
         effective.solver.duration_s = scenario.duration_s
-    effective.tank.volume_m3 *= scenario.tank_volume_multiplier
+    if effective.tank.in_loop:
+        effective.tank.volume_m3 *= scenario.tank_volume_multiplier
+    else:
+        effective.tank.direct_loop_volume_m3 *= scenario.tank_volume_multiplier
     effective.controller.min_on_s *= scenario.minimum_time_multiplier
     effective.controller.min_off_s *= scenario.minimum_time_multiplier
     effective.controller.kp_per_k *= scenario.kp_multiplier
@@ -691,7 +694,7 @@ class SimulationEngine:
             )
             coolant_mass_kg = (
                 initial_coolant_state.density_kg_m3
-                * run_config.tank.volume_m3
+                * run_config.tank.active_volume_m3
             )
             if requires_running_steady_state:
                 steady_initialization = self._solve_running_steady_state(
@@ -3096,7 +3099,7 @@ class SimulationEngine:
         moving_derivative = moving_evaluation.derivative
         residuals = moving_evaluation.residuals
 
-        ambient_tank_heat = config.tank.ambient_ua_w_k * (
+        ambient_tank_heat = config.tank.active_ambient_ua_w_k * (
             config.ambient_temperature_k - state.tank_temperature_k
         )
         tank_capacity = coolant_mass_kg * cp
@@ -4258,6 +4261,9 @@ class SimulationEngine:
         boundary_power = SimulationEngine._total_boundary_power(physics, state, config)
         return {
             "time_s": time_s,
+            "tank_in_loop": config.tank.in_loop,
+            "active_coolant_volume_m3": config.tank.active_volume_m3,
+            "active_coolant_ambient_ua_w_k": config.tank.active_ambient_ua_w_k,
             "tank_temperature_k": state.tank_temperature_k,
             "load_temperature_k": state.load_temperature_k,
             "evaporator_wall_min_k": min(

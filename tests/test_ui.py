@@ -34,6 +34,29 @@ class UiTests(unittest.TestCase):
         self.assertAlmostEqual(updated.ambient_temperature_k, 304.15)
         self.assertEqual(updated.solver.duration_s, 900.0)
 
+    def test_liquid_topology_inputs_are_applied_atomically(self) -> None:
+        source = default_config()
+
+        updated = apply_engineering_inputs(
+            source,
+            {
+                "tank_in_loop": False,
+                "tank_l": 25.0,
+                "direct_loop_volume_l": 3.5,
+            },
+        )
+
+        self.assertTrue(source.tank.in_loop)
+        self.assertFalse(updated.tank.in_loop)
+        self.assertAlmostEqual(updated.tank.volume_m3, 0.025)
+        self.assertAlmostEqual(updated.tank.direct_loop_volume_m3, 0.0035)
+        rows = {
+            row["参数"]: row
+            for row in engineering_config_change_rows(source, updated)
+        }
+        self.assertEqual(rows["液体回路拓扑"]["应用后"], "水箱旁通直通循环")
+        self.assertEqual(rows["直通回路等效液体容积"]["应用后"], "3.5")
+
     def test_refrigeration_component_engineering_inputs_are_converted_to_si(self) -> None:
         source = default_config()
         source_snapshot = source.model_dump(mode="python")

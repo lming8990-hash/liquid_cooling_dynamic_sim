@@ -278,13 +278,14 @@ def build_scenario_specs(config: SimulationConfig, scenario_id: ScenarioId) -> l
             )
         ]
     if scenario_id == ScenarioId.TANK_SWEEP:
+        volume_name = "水箱" if config.tank.in_loop else "直通回路等效容积"
         return [
             ScenarioSpec(
                 id=scenario_id,
                 duration_s=duration,
                 event_time_s=event_time,
                 tank_volume_multiplier=multiplier,
-                label=f"{multiplier:g}×水箱",
+                label=f"{multiplier:g}×{volume_name}",
             )
             for multiplier in (0.5, 1.0, 2.0, 4.0)
         ]

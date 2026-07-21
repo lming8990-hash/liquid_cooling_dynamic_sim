@@ -145,12 +145,20 @@ def build_result_archive(
         "comparison.csv": _standard_utf8_bytes(batch.comparison.to_csv(index=False), with_bom=True),
     }
     run_directories: dict[str, str] = {}
+    effective_liquid_topologies: dict[str, dict[str, float | bool]] = {}
     protection_disabled_runs: list[str] = []
     for ordinal, (label, result) in enumerate(batch.runs.items(), start=1):
         prefix = _run_directory(ordinal, label)
         run_directories[label] = prefix
         scenario = batch.specs[label]
         effective_config = build_effective_config(config, scenario)
+        effective_liquid_topologies[label] = {
+            "tank_in_loop": effective_config.tank.in_loop,
+            "active_coolant_volume_m3": effective_config.tank.active_volume_m3,
+            "active_coolant_ambient_ua_w_k": (
+                effective_config.tank.active_ambient_ua_w_k
+            ),
+        }
         if not effective_config.protection.enabled:
             protection_disabled_runs.append(label)
         artifacts[f"{prefix}/scenario.json"] = _json_bytes(scenario.model_dump(mode="json"))
@@ -177,6 +185,12 @@ def build_result_archive(
         "dependencies": _dependency_versions(),
         "scenario_id": batch.scenario_id.value,
         "preset_id": matched_preset.id.value if matched_preset is not None else None,
+        "liquid_topology": {
+            "tank_in_loop": config.tank.in_loop,
+            "active_coolant_volume_m3": config.tank.active_volume_m3,
+            "active_coolant_ambient_ua_w_k": config.tank.active_ambient_ua_w_k,
+        },
+        "effective_liquid_topologies": effective_liquid_topologies,
         "config_sha256": sha256(artifacts["config.json"]).hexdigest(),
         "run_id": metadata_payload.get("run_id"),
         "batch_created_at_utc": metadata_payload.get("created_at_utc"),

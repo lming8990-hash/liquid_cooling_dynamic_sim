@@ -245,6 +245,65 @@ class ResultIdentityAndStaleBatchTests(unittest.TestCase):
         self.assertIn("KPI 对比", {item.value for item in app.subheader})
         self.assertGreater(len(app.get("plotly_chart")), 0)
 
+    def test_overview_keeps_archived_topology_and_control_period_after_form_edits(
+        self,
+    ) -> None:
+        archived_config, batch = startup_batch()
+        archived_config.tank.in_loop = False
+        archived_config.tank.direct_loop_volume_m3 = 0.003
+        archived_config.controller.control_period_s = 2.0
+
+        app = AppTest.from_file("app.py", default_timeout=30)
+        app.session_state["config_json"] = archived_config.model_dump_json()
+        app.session_state["last_batch_config_json"] = archived_config.model_dump_json()
+        app.session_state["last_batch"] = batch
+        app.session_state["last_batch_metadata"] = {
+            "run_id": "run-archived-config-001",
+            "created_at_utc": "2026-07-21T00:00:00Z",
+        }
+        app.run()
+
+        current_config = archived_config.model_copy(deep=True)
+        current_config.tank.in_loop = True
+        current_config.controller.control_period_s = 7.0
+        app.session_state["config_json"] = current_config.model_dump_json()
+        app.run()
+
+        self.assertEqual(app.exception, [])
+        self.assertTrue(
+            any("当前表单参数已修改" in item.value for item in app.warning)
+        )
+
+        chart_specs = [
+            json.loads(element.proto.spec) for element in app.get("plotly_chart")
+        ]
+        architecture = next(
+            chart
+            for chart in chart_specs
+            if any(
+                "液体回路 ·" in str(annotation.get("text", ""))
+                for annotation in chart.get("layout", {}).get("annotations", [])
+            )
+        )
+        architecture_text = " ".join(
+            str(annotation.get("text", ""))
+            for annotation in architecture["layout"]["annotations"]
+        )
+        self.assertIn("液体回路 · 水箱旁通", architecture_text)
+        self.assertIn("直通回路<br>等效库存 3 L", architecture_text)
+        self.assertNotIn("混合水箱", architecture_text)
+
+        status_rows = [
+            item.value
+            for item in app.markdown
+            if "lc-sidebar-row" in item.value
+        ]
+        control_period_row = next(
+            item for item in status_rows if "控制周期" in item
+        )
+        self.assertIn("<strong>2 s</strong>", control_period_row)
+        self.assertNotIn("<strong>7 s</strong>", control_period_row)
+
     def test_numerical_quality_failure_is_red_on_result_page(self) -> None:
         app = self._seeded_app(
             synthetic_result(
