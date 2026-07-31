@@ -549,6 +549,17 @@ body {{
   margin: 0;
 }}
 
+.st-key-dashboard_topbar [data-testid="stPopoverButton"],
+.st-key-toolbar_run_simulation button {{
+  white-space: nowrap;
+}}
+
+.st-key-dashboard_topbar [data-testid="stCaptionContainer"] p {{
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}}
+
 .lc-batch-id {{
   display: inline-flex;
   min-height: 2.25rem;
@@ -578,7 +589,9 @@ body {{
   color: #f8fbff !important;
   font-size: 1rem;
   line-height: 1.45;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  white-space: normal;
 }}
 
 .st-key-dashboard_nav [data-testid="stButton"] > button {{
@@ -854,10 +867,11 @@ body {{
   }}
 
   .lc-footer {{
-    position: fixed;
-    inset: auto 0 0 0;
+    position: relative;
+    inset: auto;
     width: 100vw;
-    margin: 0;
+    margin-top: 10px;
+    margin-left: calc(0px - var(--lc-sidebar-width) - 19px);
   }}
 }}
 
@@ -922,6 +936,38 @@ body {{
 
   .lc-main-grid--secondary {{
     gap: 0.95rem;
+  }}
+}}
+
+@media (max-width: 1366px) {{
+  .st-key-analysis_two_panel [data-testid="stHorizontalBlock"] {{
+    flex-direction: column;
+  }}
+
+  .st-key-analysis_two_panel [data-testid="stColumn"] {{
+    width: 100% !important;
+    min-width: 0 !important;
+    flex: 1 1 100% !important;
+  }}
+}}
+
+@media (min-width: 1025px) and (max-width: 1366px) {{
+  .st-key-dashboard_topbar [data-testid="stHorizontalBlock"] {{
+    display: grid;
+    grid-template-columns:
+      minmax(88px, 0.8fr)
+      minmax(0, 1.6fr)
+      minmax(120px, 1.1fr)
+      minmax(116px, 1fr)
+      minmax(116px, 1fr)
+      42px;
+    gap: 0.5rem;
+  }}
+
+  .st-key-dashboard_topbar [data-testid="stColumn"] {{
+    width: auto !important;
+    min-width: 0 !important;
+    flex: none !important;
   }}
 }}
 
@@ -1021,9 +1067,11 @@ body {{
   }}
 
   .st-key-dashboard_topbar {{
-    width: calc(100vw - var(--lc-sidebar-width));
+    width: 100%;
     height: auto;
     min-height: var(--lc-topbar-height);
+    margin-right: 0;
+    margin-left: 0;
     overflow: visible;
   }}
 
@@ -1031,6 +1079,21 @@ body {{
     width: auto !important;
     min-width: 0 !important;
     flex: none !important;
+  }}
+
+  .st-key-result_unit_controls [data-testid="stHorizontalBlock"] {{
+    flex-direction: column;
+  }}
+
+  .st-key-result_unit_controls [data-testid="stColumn"] {{
+    width: 100% !important;
+    min-width: 0 !important;
+    flex: 1 1 100% !important;
+  }}
+
+  .lc-footer {{
+    width: 100%;
+    margin-left: 0;
   }}
 }}
 
@@ -1099,6 +1162,18 @@ body {{
   .st-key-overview_middle [data-testid="stHorizontalBlock"],
   .st-key-overview_bottom [data-testid="stHorizontalBlock"] {{
     grid-template-columns: minmax(0, 1fr);
+  }}
+
+  .st-key-analysis_two_panel [data-testid="stHorizontalBlock"],
+  .st-key-result_unit_controls [data-testid="stHorizontalBlock"] {{
+    flex-direction: column;
+  }}
+
+  .st-key-analysis_two_panel [data-testid="stColumn"],
+  .st-key-result_unit_controls [data-testid="stColumn"] {{
+    width: 100% !important;
+    min-width: 0 !important;
+    flex: 1 1 100% !important;
   }}
 
   .st-key-overview_middle [data-testid="stColumn"]:last-child,

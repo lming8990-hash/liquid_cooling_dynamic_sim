@@ -3,8 +3,16 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from liquid_cooling_sim.config import ScenarioId, default_config
-from liquid_cooling_sim.dashboard import build_overview_snapshot
+from liquid_cooling_sim.config import (
+    RefrigerationCycleMode,
+    ScenarioId,
+    default_config,
+)
+from liquid_cooling_sim.dashboard import (
+    build_equivalent_cycle_status,
+    build_overview_snapshot,
+    is_system_equivalent_cycle_frame,
+)
 from liquid_cooling_sim.display_units import DisplayUnits
 from liquid_cooling_sim.engine import EventRecord, SimulationResult, SolverDiagnostics
 from liquid_cooling_sim.reporting import RunAssessment
@@ -70,6 +78,171 @@ def _result(*, completed: bool = True, protection_disabled: bool = False) -> Sim
 
 
 class DashboardSnapshotTests(unittest.TestCase):
+    def test_completed_model_limited_result_uses_nonpassing_run_label(self) -> None:
+        config = default_config()
+        result = _result()
+        result.summary["model_state_limit_active"] = True
+        batch = ScenarioBatchResult(
+            ScenarioId.COMPRESSOR_LOCKOUT,
+            {"0.5×最小开停时间": result},
+            pd.DataFrame(),
+        )
+
+        with patch(
+            "liquid_cooling_sim.dashboard.assess_result",
+            return_value=_assessment("attention"),
+        ):
+            snapshot = build_overview_snapshot(config, batch)
+
+        self.assertEqual(snapshot.run_status.state, "complete")
+        self.assertEqual(snapshot.run_status.label, "模型受限")
+        self.assertEqual(snapshot.run_status.level, "attention")
+
+    def test_completed_model_limit_event_without_summary_flag_uses_nonpassing_run_label(
+        self,
+    ) -> None:
+        config = default_config()
+        result = _result()
+        result.events.append(
+            EventRecord(
+                1.0,
+                "evaporator_superheat_model_limit",
+                "warning",
+                "蒸发器过热状态达到模型限幅",
+            )
+        )
+        batch = ScenarioBatchResult(
+            ScenarioId.COMPRESSOR_LOCKOUT,
+            {"0.5×最小开停时间": result},
+            pd.DataFrame(),
+        )
+
+        with patch(
+            "liquid_cooling_sim.dashboard.assess_result",
+            return_value=_assessment("attention"),
+        ):
+            snapshot = build_overview_snapshot(config, batch)
+
+        self.assertNotIn("model_state_limit_active", result.summary)
+        self.assertEqual(snapshot.run_status.state, "complete")
+        self.assertEqual(snapshot.run_status.label, "模型受限")
+        self.assertEqual(snapshot.run_status.level, "attention")
+
+    def test_cycle_modes_have_mode_specific_refrigerant_and_charge_summaries(
+        self,
+    ) -> None:
+        cascade = default_config()
+        cascade.cycle.mode = RefrigerationCycleMode.CASCADE
+        cascade.cycle.cascade.high_stage_refrigerant_name = "R448A"
+        cascade.cycle.cascade.low_stage_refrigerant_name = "R508B"
+        cascade.cycle.cascade.high_stage_charge_kg = 1.3
+        cascade.cycle.cascade.low_stage_charge_kg = 0.7
+
+        auto_cascade = default_config()
+        auto_cascade.cycle.mode = RefrigerationCycleMode.AUTO_CASCADE
+        auto_cascade.cycle.auto_cascade.mixture.components = ("R441A", "R23")
+        auto_cascade.cycle.auto_cascade.mixture.overall_mass_fractions = (
+            0.62,
+            0.38,
+        )
+        auto_cascade.cycle.auto_cascade.total_charge_kg = 1.7
+
+        parallel = default_config()
+        parallel.cycle.mode = RefrigerationCycleMode.PARALLEL_DUAL_CIRCUIT
+        parallel.refrigerant.name = "R410A"
+        parallel.cycle.parallel_dual_circuit.circuit_count = 2
+        parallel.cycle.parallel_dual_circuit.per_circuit_charge_kg = 0.6
+
+        co2 = default_config()
+        co2.cycle.mode = RefrigerationCycleMode.TRANSCRITICAL_CO2
+        co2.refrigerant.name = "R134a"
+        co2.refrigerant.charge_kg = 1.45
+
+        cases = (
+            (
+                "cascade",
+                cascade,
+                ("HT R448A", "LT R508B"),
+                2.0,
+                "HT 1.300 kg + LT 0.700 kg",
+            ),
+            (
+                "auto_cascade",
+                auto_cascade,
+                ("R441A 62%", "R23 38%"),
+                1.7,
+                "局部气/液组成未求解",
+            ),
+            (
+                "parallel",
+                parallel,
+                ("R410A ×2",),
+                1.2,
+                "每回路 0.600 kg × 2",
+            ),
+            (
+                "transcritical_co2",
+                co2,
+                ("R744 (CO₂)",),
+                2.0,
+                "R744 亚临界参考预设库存",
+            ),
+        )
+
+        for name, config, refrigerant_fragments, charge, charge_detail in cases:
+            with self.subTest(mode=name):
+                snapshot = build_overview_snapshot(
+                    config,
+                    selected_scenario_id=ScenarioId.STARTUP_COOLDOWN,
+                )
+                fields = {item.key: item for item in snapshot.fields}
+                for fragment in refrigerant_fragments:
+                    self.assertIn(fragment, fields["refrigerant"].display_value)
+                self.assertIn("系统级等效可运行", fields["refrigerant"].detail)
+                self.assertAlmostEqual(float(fields["charge"].raw_value), charge)
+                self.assertIn(charge_detail, fields["charge"].detail)
+
+        co2_fields = {
+            item.key: item
+            for item in build_overview_snapshot(co2).fields
+        }
+        self.assertNotIn("R134a", co2_fields["refrigerant"].display_value)
+
+    def test_cycle_summary_override_does_not_reassess_saved_result_as_current_edit(
+        self,
+    ) -> None:
+        archived = default_config()
+        preview = archived.model_copy(deep=True)
+        preview.cycle.mode = RefrigerationCycleMode.AUTO_CASCADE
+        preview.cycle.auto_cascade.total_charge_kg = 1.6
+        result = _result()
+        batch = ScenarioBatchResult(
+            ScenarioId.STARTUP_COOLDOWN,
+            {"启动降温": result},
+            pd.DataFrame(),
+        )
+
+        with patch(
+            "liquid_cooling_sim.dashboard.assess_result",
+            return_value=_assessment(),
+        ) as assessor:
+            snapshot = build_overview_snapshot(
+                archived,
+                batch,
+                cycle_summary_config=preview,
+            )
+
+        fields = {item.key: item for item in snapshot.fields}
+        self.assertIn("R134a 55%", fields["refrigerant"].display_value)
+        self.assertEqual(fields["charge"].raw_value, 1.6)
+        self.assertTrue(snapshot.has_result)
+        self.assertEqual(snapshot.run_status.state, "complete")
+        assessed_config = assessor.call_args.args[1]
+        self.assertEqual(
+            assessed_config.cycle.mode,
+            RefrigerationCycleMode.SINGLE_STAGE,
+        )
+
     def test_unrun_snapshot_never_invents_result_or_protection_values(self) -> None:
         config = default_config()
 
@@ -129,6 +302,86 @@ class DashboardSnapshotTests(unittest.TestCase):
         self.assertEqual(statuses["flow"].raw_value, 8.0)
         self.assertEqual(statuses["tank_temperature"].raw_value, 28.0)
         assessor.assert_called_once()
+
+    def test_system_equivalent_snapshot_marks_true_cycle_points_unresolved(self) -> None:
+        config = default_config()
+        config.cycle.mode = RefrigerationCycleMode.CASCADE
+        result = _result()
+        result.events.extend(
+            (
+                EventRecord(
+                    1.0,
+                    "reference_high_pressure_trip",
+                    "warning",
+                    "参考求解器高压保护动作",
+                ),
+                EventRecord(
+                    1.0,
+                    "reference_safety_trip",
+                    "trip",
+                    "参考求解器保护停机",
+                ),
+            )
+        )
+        frame = result.time_series
+        frame["cycle_mode"] = RefrigerationCycleMode.CASCADE.value
+        frame["cycle_transient_support_level"] = "system_equivalent"
+        frame["support_level"] = "system_equivalent"
+        frame["reference_solver_mode"] = "single_stage"
+        frame["property_fluid"] = "R134a"
+        frame[["low_pressure_pa", "high_pressure_pa", "superheat_k", "subcool_k"]] = float(
+            "nan"
+        )
+        frame["cascade_low_stage_charge_kg"] = 0.7
+        frame["cascade_high_stage_charge_kg"] = 1.3
+        frame["cascade_total_charge_kg"] = 2.0
+        frame["cascade_charge_closure_kg"] = 0.0
+        frame["cascade_equivalent_system_evaporator_heat_w"] = 4000.0
+        frame["cascade_equivalent_evaporator_capacity_w"] = 4000.0
+        frame["cascade_equivalent_thermal_storage_power_w"] = 100.0
+        frame["cascade_equivalent_heat_sink_rejection_w"] = 5400.0
+        frame["cascade_equivalent_energy_closure_w"] = 0.0
+        frame["cascade_equivalent_total_compressor_power_w"] = 1500.0
+        frame["coolant_to_evaporator_heat_w"] = 3900.0
+        result.summary["maximum_high_pressure_pa"] = float("nan")
+        batch = ScenarioBatchResult(
+            ScenarioId.STARTUP_COOLDOWN,
+            {"复叠": result},
+            pd.DataFrame(),
+        )
+
+        with patch(
+            "liquid_cooling_sim.dashboard.assess_result",
+            return_value=_assessment("attention"),
+        ):
+            snapshot = build_overview_snapshot(config, batch)
+
+        self.assertTrue(is_system_equivalent_cycle_frame(frame))
+        statuses = {item.key: item for item in snapshot.key_statuses}
+        for key in ("low_pressure", "high_pressure", "superheat", "subcool"):
+            self.assertEqual(statuses[key].display_value, "未求解")
+            self.assertEqual(statuses[key].level, "unassessed")
+            self.assertEqual(statuses[key].trend, ())
+        kpis = {item.key: item for item in snapshot.kpis}
+        self.assertEqual(kpis["high_pressure_peak"].display_value, "未求解")
+        self.assertEqual(kpis["high_pressure_peak"].label, "真实压力峰值（高压）")
+        protections = {item.key: item for item in snapshot.protections}
+        for key in ("low_pressure", "high_pressure"):
+            self.assertEqual(protections[key].status, "不可判定")
+            self.assertEqual(protections[key].level, "unassessed")
+            self.assertIn("真实压力未求解", protections[key].detail)
+
+        equivalent = build_equivalent_cycle_status(frame, DisplayUnits())
+        self.assertIsNotNone(equivalent)
+        assert equivalent is not None
+        self.assertEqual(equivalent.mode_label, "复叠式双回路")
+        self.assertIn("真实高低压", equivalent.unresolved_scope)
+        quantities = {item.key: item for item in equivalent.architecture_quantities}
+        self.assertEqual(
+            quantities["cascade_equivalent_heat_sink_rejection_w"].display_value,
+            "5.400",
+        )
+        self.assertEqual(quantities["cascade_total_charge_kg"].raw_value, 2.0)
 
     def test_completed_kpis_use_summary_and_integrated_compressor_energy(self) -> None:
         config = default_config()
@@ -321,7 +574,7 @@ class DashboardSnapshotTests(unittest.TestCase):
             "恢复时间（±0.2 K）",
         )
 
-    def test_cleared_historical_protection_event_is_detail_not_current_alarm(self) -> None:
+    def test_cleared_historical_trip_is_not_mislabeled_as_never_triggered(self) -> None:
         config = default_config()
         result = _result()
         result.events.extend(
@@ -340,8 +593,8 @@ class DashboardSnapshotTests(unittest.TestCase):
             snapshot = build_overview_snapshot(config, batch)
 
         protections = {item.key: item for item in snapshot.protections}
-        self.assertEqual(protections["low_flow"].status, "未触发")
-        self.assertEqual(protections["low_flow"].level, "within")
+        self.assertEqual(protections["low_flow"].status, "曾触发（已解除）")
+        self.assertEqual(protections["low_flow"].level, "attention")
         self.assertIn("本次运行曾触发：low_flow_trip", protections["low_flow"].detail)
         self.assertEqual(protections["minimum_off"].status, "未触发锁定")
         self.assertEqual(protections["minimum_off"].level, "within")

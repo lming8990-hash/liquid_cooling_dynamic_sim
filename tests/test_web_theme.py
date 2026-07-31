@@ -87,6 +87,13 @@ def test_css_covers_kpis_footer_buttons_focus_disabled_status_and_charts() -> No
     assert "box-shadow" in _rule_for(".lc-card")
 
 
+def test_desktop_footer_remains_in_document_flow_and_does_not_cover_charts() -> None:
+    desktop = _css_body().split("@media (min-width: 1281px)", 1)[1]
+
+    assert ".lc-footer {\n    position: relative;\n    inset: auto;" in desktop
+    assert ".lc-footer {\n    position: fixed;" not in desktop
+
+
 def test_native_streamlit_widgets_are_pinned_to_the_light_dashboard_theme() -> None:
     config_path = Path(__file__).parents[1] / ".streamlit" / "config.toml"
     with config_path.open("rb") as stream:
@@ -129,9 +136,19 @@ def test_sidebar_status_cards_remain_in_flow_and_cannot_cover_navigation() -> No
     assert "overflow-y: auto" in sidebar_rule
 
 
+def test_sidebar_brand_wraps_instead_of_clipping_the_product_name() -> None:
+    brand_rule = _rule_for(".st-key-sidebar_brand h2")
+
+    assert "white-space: normal" in brand_rule
+    assert "overflow-wrap: anywhere" in brand_rule
+    assert "text-wrap: balance" in brand_rule
+    assert "white-space: nowrap" not in brand_rule
+
+
 def test_css_defines_all_required_responsive_breakpoints() -> None:
     css = _css_body()
     assert "@media (min-width: 1440px)" in css
+    assert "@media (min-width: 1025px) and (max-width: 1366px)" in css
     assert "@media (max-width: 1280px)" in css
     assert "@media (max-width: 1024px)" in css
     assert "@media (max-width: 768px)" in css
@@ -152,6 +169,53 @@ def test_narrow_layout_prevents_horizontal_overflow_and_collapses_grids() -> Non
     assert "width: min(88vw, 320px) !important" in mobile
     assert "display: block" in mobile
     assert "min-width: 0" in css
+
+
+def test_mid_width_topbar_keeps_actions_on_one_line_without_clipping() -> None:
+    css = _css_body()
+    breakpoint = css.split(
+        "@media (min-width: 1025px) and (max-width: 1366px)",
+        1,
+    )[1].split("@media (max-width: 1280px)", 1)[0]
+
+    assert '.st-key-dashboard_topbar [data-testid="stHorizontalBlock"]' in breakpoint
+    assert "grid-template-columns:" in breakpoint
+    assert "minmax(116px, 1fr)" in breakpoint
+    assert '.st-key-dashboard_topbar [data-testid="stColumn"]' in breakpoint
+    assert "min-width: 0 !important" in breakpoint
+    assert (
+        '.st-key-dashboard_topbar [data-testid="stPopoverButton"]' in css
+        and "white-space: nowrap" in css
+    )
+    assert (
+        '.st-key-dashboard_topbar [data-testid="stCaptionContainer"] p' in css
+        and "text-overflow: ellipsis" in css
+    )
+
+
+def test_mobile_analysis_panels_and_unit_controls_collapse_to_one_column() -> None:
+    css = _css_body()
+    analysis_breakpoint = css.split("@media (max-width: 1366px)", 1)[1].split(
+        "@media (max-width: 1280px)", 1
+    )[0]
+    tablet = css.split("@media (max-width: 1024px)", 1)[1].split(
+        "@media (max-width: 768px)", 1
+    )[0]
+
+    assert (
+        '.st-key-analysis_two_panel [data-testid="stHorizontalBlock"]'
+        in analysis_breakpoint
+    )
+    assert '.st-key-analysis_two_panel [data-testid="stColumn"]' in analysis_breakpoint
+    assert "flex-direction: column" in analysis_breakpoint
+    assert "flex: 1 1 100% !important" in analysis_breakpoint
+    assert '.st-key-result_unit_controls [data-testid="stHorizontalBlock"]' in tablet
+    assert '.st-key-result_unit_controls [data-testid="stColumn"]' in tablet
+    assert "flex-direction: column" in tablet
+    assert "flex: 1 1 100% !important" in tablet
+    assert ".lc-footer" in tablet
+    assert "width: 100%" in tablet
+    assert "margin-left: 0" in tablet
 
 
 def test_compatibility_radio_is_visually_hidden_but_remains_interactive() -> None:

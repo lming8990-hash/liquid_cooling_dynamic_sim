@@ -14,10 +14,10 @@ from typing import Literal
 
 import pandas as pd
 
-from .config import ScenarioId, SimulationConfig
+from .config import RefrigerationCycleMode, ScenarioId, SimulationConfig
 from .display_units import DisplayUnits
 from .engine import SimulationResult, build_effective_config
-from .presets import match_preset
+from .presets import PresetId, load_preset, match_preset
 from .reporting import RunAssessment, assess_result
 from .scenarios import (
     LOAD_STEP_CONTROL_BAND_K,
@@ -61,6 +61,38 @@ class KeyStatus:
     raw_value: float | str | bool | None
     trend: tuple[float, ...]
     level: EvidenceLevel
+
+
+@dataclass(frozen=True, slots=True)
+class EquivalentCycleQuantity:
+    """One solved system total or architecture-accounting quantity."""
+
+    key: str
+    label: str
+    display_value: str
+    unit: str
+    raw_value: float | str | bool | None
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class EquivalentCycleStatus:
+    """Display contract for an advanced system-equivalent cycle result.
+
+    The contract deliberately separates solved liquid/system totals from
+    architecture bookkeeping.  It never promotes the namespaced reference
+    pressure or cycle-point states to results of the requested architecture.
+    """
+
+    mode: RefrigerationCycleMode
+    mode_label: str
+    support_label: str
+    reference_solver_mode: str
+    property_fluid: str
+    solved_scope: str
+    unresolved_scope: str
+    system_quantities: tuple[EquivalentCycleQuantity, ...]
+    architecture_quantities: tuple[EquivalentCycleQuantity, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +152,12 @@ class OverviewSnapshot:
 _NOT_EVALUATED = "未评估"
 _MISSING = "--"
 _TREND_POINTS = 30
+_MODEL_STATE_LIMIT_EVENT_CODES = frozenset(
+    {
+        "evaporator_superheat_model_limit",
+        "condenser_subcool_model_limit",
+    }
+)
 
 
 def _resolved_display_units(
@@ -150,6 +188,372 @@ def _finite_float(value: object) -> float | None:
     except (TypeError, ValueError):
         return None
     return converted if isfinite(converted) else None
+
+
+def _latest_text(frame: pd.DataFrame, column: str) -> str | None:
+    if frame.empty or column not in frame:
+        return None
+    values = frame[column].dropna()
+    if values.empty:
+        return None
+    value = str(values.iloc[-1]).strip()
+    return value or None
+
+
+def cycle_support_level_from_frame(frame: pd.DataFrame) -> str | None:
+    """Return the recorded cycle support level without guessing from NaNs."""
+
+    for column in ("cycle_transient_support_level", "support_level"):
+        value = _latest_text(frame, column)
+        if value is not None:
+            return value
+    return None
+
+
+def is_system_equivalent_cycle_frame(frame: pd.DataFrame) -> bool:
+    """Whether a frame contains an explicitly disclosed system equivalent."""
+
+    return cycle_support_level_from_frame(frame) == "system_equivalent"
+
+
+_EQUIVALENT_MODE_LABELS: dict[RefrigerationCycleMode, str] = {
+    RefrigerationCycleMode.PARALLEL_DUAL_CIRCUIT: "双独立回路并联",
+    RefrigerationCycleMode.ECONOMIZED_VAPOR_INJECTION: "经济器喷气增焓",
+    RefrigerationCycleMode.CASCADE: "复叠式双回路",
+    RefrigerationCycleMode.AUTO_CASCADE: "自复叠",
+    RefrigerationCycleMode.TRANSCRITICAL_CO2: "R744 跨临界架构",
+}
+
+
+def _equivalent_quantity(
+    frame: pd.DataFrame,
+    key: str,
+    label: str,
+    unit: str,
+    *,
+    converter=lambda value: value,
+    digits: int = 3,
+    detail: str = "",
+) -> EquivalentCycleQuantity:
+    raw = _latest(frame, key)
+    displayed = None if raw is None else _finite_float(converter(raw))
+    return EquivalentCycleQuantity(
+        key=key,
+        label=label,
+        display_value=_format_number(displayed, digits),
+        unit=unit if displayed is not None else "",
+        raw_value=displayed,
+        detail=detail,
+    )
+
+
+def build_equivalent_cycle_status(
+    frame: pd.DataFrame,
+    display_units: DisplayUnits | None = None,
+) -> EquivalentCycleStatus | None:
+    """Build a neutral advanced-cycle status card from public result fields.
+
+    ``None`` means the result is not a system-equivalent run.  Reference-only
+    fields are intentionally ignored even when present under ``reference_*``.
+    """
+
+    if not is_system_equivalent_cycle_frame(frame):
+        return None
+    units = display_units or DisplayUnits()
+    mode_value = _latest_text(frame, "cycle_mode")
+    try:
+        mode = RefrigerationCycleMode(mode_value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"系统级等效结果缺少有效 cycle_mode：{mode_value!r}"
+        ) from exc
+    if mode not in _EQUIVALENT_MODE_LABELS:
+        raise ValueError(f"{mode.value} 不是系统级等效循环模式")
+
+    system_quantities = (
+        _equivalent_quantity(
+            frame,
+            "tank_temperature_k",
+            "回路供液温度",
+            units.temperature,
+            converter=units.temperature_from_k,
+            digits=2,
+            detail="液体侧动态状态",
+        ),
+        _equivalent_quantity(
+            frame,
+            "flow_m3_s",
+            "冷却液流量",
+            units.flow,
+            converter=units.flow_from_m3_s,
+            digits=2,
+            detail="液体侧动态状态",
+        ),
+        _equivalent_quantity(
+            frame,
+            "coolant_to_evaporator_heat_w",
+            "液侧送入蒸发器热量",
+            "kW",
+            converter=lambda value: value / 1000.0,
+            digits=3,
+            detail="系统级等效总量",
+        ),
+        _equivalent_quantity(
+            frame,
+            "compressor_power_w",
+            "压缩机等效功率",
+            "kW",
+            converter=lambda value: value / 1000.0,
+            digits=3,
+            detail="系统级等效总量",
+        ),
+    )
+
+    architecture: list[EquivalentCycleQuantity] = []
+
+    def append_energy_if_available(
+        key: str,
+        label: str,
+        *,
+        detail: str = "等效聚合总量",
+    ) -> None:
+        if _latest(frame, key) is None:
+            return
+        architecture.append(
+            _equivalent_quantity(
+                frame,
+                key,
+                label,
+                "kW",
+                converter=lambda value: value / 1000.0,
+                detail=detail,
+            )
+        )
+
+    if mode == RefrigerationCycleMode.PARALLEL_DUAL_CIRCUIT:
+        for key, label in (
+            ("parallel_circuit_a_equivalent_capacity_w", "A 回路等效能力"),
+            ("parallel_circuit_b_equivalent_capacity_w", "B 回路等效能力"),
+            ("parallel_equivalent_total_capacity_w", "双回路等效总能力"),
+            (
+                "parallel_equivalent_total_compressor_power_w",
+                "双回路等效总压缩功率",
+            ),
+        ):
+            append_energy_if_available(
+                key,
+                label,
+                detail="等效聚合 · 对称代数分配",
+            )
+        for key, label in (
+            ("parallel_circuit_a_charge_kg", "A 回路名义库存"),
+            ("parallel_circuit_b_charge_kg", "B 回路名义库存"),
+            ("parallel_total_charge_kg", "双回路名义总库存"),
+            ("parallel_charge_closure_kg", "库存闭合差"),
+        ):
+            architecture.append(
+                _equivalent_quantity(frame, key, label, "kg", detail="配置记账量")
+            )
+        architecture.append(
+            EquivalentCycleQuantity(
+                "parallel_independent_staging_solved",
+                "A/B 回路独立启停与压力",
+                "未求解",
+                "",
+                False,
+                "当前仅为对称等效聚合",
+            )
+        )
+    elif mode == RefrigerationCycleMode.CASCADE:
+        for key, label in (
+            ("cascade_equivalent_system_evaporator_heat_w", "系统等效蒸发器吸热"),
+            ("cascade_equivalent_evaporator_capacity_w", "等效制冷能力"),
+            (
+                "cascade_equivalent_total_compressor_power_w",
+                "等效总压缩功率",
+            ),
+            ("cascade_equivalent_thermal_storage_power_w", "等效热库存变化率"),
+            ("cascade_equivalent_heat_sink_rejection_w", "等效热沉排热"),
+            ("cascade_equivalent_energy_closure_w", "等效能量闭合差"),
+        ):
+            append_energy_if_available(key, label)
+        for key, label in (
+            ("cascade_low_stage_charge_kg", "低温级名义库存"),
+            ("cascade_high_stage_charge_kg", "高温级名义库存"),
+            ("cascade_total_charge_kg", "高低温级名义总库存"),
+            ("cascade_charge_closure_kg", "库存闭合差"),
+        ):
+            architecture.append(
+                _equivalent_quantity(frame, key, label, "kg", detail="配置记账量")
+            )
+        architecture.extend(
+            (
+                EquivalentCycleQuantity(
+                    "cascade_lt_ht_stage_power_resolved",
+                    "高低温级功率拆分",
+                    "未求解",
+                    "",
+                    False,
+                    "仅发布整机等效聚合功率",
+                ),
+                EquivalentCycleQuantity(
+                    "cascade_interface_heat_resolved",
+                    "复叠换热器内部传热",
+                    "未求解",
+                    "",
+                    False,
+                    "不发布虚构的 LT/HT 级间状态",
+                ),
+            )
+        )
+    elif mode == RefrigerationCycleMode.AUTO_CASCADE:
+        for key, label in (
+            ("auto_cascade_equivalent_evaporator_capacity_w", "自复叠等效制冷能力"),
+            ("auto_cascade_equivalent_compressor_power_w", "自复叠等效压缩功率"),
+            ("auto_cascade_equivalent_heat_sink_rejection_w", "等效热沉排热"),
+        ):
+            append_energy_if_available(key, label)
+        total = _equivalent_quantity(
+            frame,
+            "auto_cascade_total_charge_kg",
+            "混合冷媒名义总库存",
+            "kg",
+            detail="配置记账量",
+        )
+        architecture.append(total)
+        for index in (1, 2):
+            name = _latest_text(frame, f"auto_cascade_component_{index}_name")
+            fraction = _latest(frame, f"auto_cascade_component_{index}_mass_fraction")
+            label = f"组分 {index} 库存" if name is None else f"{name} 名义库存"
+            architecture.append(
+                _equivalent_quantity(
+                    frame,
+                    f"auto_cascade_component_{index}_mass_kg",
+                    label,
+                    "kg",
+                    detail=(
+                        "总组成记账量"
+                        if fraction is None
+                        else f"总质量分数 {fraction:.1%}"
+                    ),
+                )
+            )
+        architecture.append(
+            _equivalent_quantity(
+                frame,
+                "auto_cascade_total_mass_closure_kg",
+                "组分质量闭合差",
+                "kg",
+                detail="不代表局部气液组成",
+            )
+        )
+        architecture.append(
+            EquivalentCycleQuantity(
+                "auto_cascade_local_composition_solved",
+                "局部气液组成与内复叠支路",
+                "未求解",
+                "",
+                False,
+                "仅总组成和名义库存闭合",
+            )
+        )
+    elif mode == RefrigerationCycleMode.ECONOMIZED_VAPOR_INJECTION:
+        for key, label in (
+            ("evi_equivalent_evaporator_capacity_w", "蒸发器等效能力"),
+            ("evi_equivalent_low_stage_compressor_power_w", "低段等效压缩功率"),
+            ("evi_equivalent_high_stage_compressor_power_w", "高段等效压缩功率"),
+            ("evi_equivalent_total_compressor_power_w", "两段等效总压缩功率"),
+            ("evi_equivalent_intercooler_heat_rejection_w", "等效中冷排热"),
+        ):
+            append_energy_if_available(
+                key,
+                label,
+                detail="等效聚合 · 两段参考总量",
+            )
+        for key, label in (
+            ("evi_evaporator_mass_flow_kg_s", "蒸发器等效流量"),
+            ("evi_injection_mass_flow_kg_s", "名义喷气流量"),
+            ("evi_high_stage_mass_flow_kg_s", "高段等效总流量"),
+            ("evi_mass_flow_closure_kg_s", "流量闭合差"),
+        ):
+            architecture.append(
+                _equivalent_quantity(
+                    frame,
+                    key,
+                    label,
+                    units.mass_flow_axis_label,
+                    converter=units.mass_flow_from_kg_s,
+                    digits=4,
+                    detail="代数名义分流",
+                )
+            )
+        architecture.append(
+            EquivalentCycleQuantity(
+                "evi_mass_flow_split_topology_resolved",
+                "真实喷气口与闪蒸罐状态",
+                "未求解",
+                "",
+                False,
+                "所示流量为名义代数分流",
+            )
+        )
+    else:  # R744 architecture reference
+        for key, label in (
+            ("r744_gas_cooler_equivalent_evaporator_capacity_w", "R744 等效制冷能力"),
+            ("r744_equivalent_compressor_power_w", "R744 等效压缩功率"),
+            ("r744_equivalent_gas_cooler_heat_rejection_w", "气冷器边界等效排热"),
+            ("r744_equivalent_energy_closure_w", "等效能量闭合差"),
+        ):
+            append_energy_if_available(
+                key,
+                label,
+                detail="等效聚合 · 亚临界参考包络",
+            )
+        architecture.extend(
+            (
+                EquivalentCycleQuantity(
+                    "property_fluid",
+                    "物性参考工质",
+                    _latest_text(frame, "property_fluid") or "R744",
+                    "",
+                    _latest_text(frame, "property_fluid") or "R744",
+                    "亚临界物性参考包络",
+                ),
+                EquivalentCycleQuantity(
+                    "r744_transcritical_pressure_solved",
+                    "真实跨临界高侧压力",
+                    "未求解",
+                    "",
+                    False,
+                    "不得使用 reference_* 压力替代",
+                ),
+                EquivalentCycleQuantity(
+                    "r744_ejector_solved",
+                    "喷射器局部状态",
+                    "未求解",
+                    "",
+                    False,
+                    "当前运行仅允许关闭喷射器",
+                ),
+            )
+        )
+
+    unresolved_scope = (
+        "真实跨临界高侧压力、气体冷却器点位、喷射器状态与冷媒库存未求解"
+        if mode == RefrigerationCycleMode.TRANSCRITICAL_CO2
+        else "该架构真实高低压、热力点位、过热/过冷与局部冷媒库存未求解"
+    )
+    return EquivalentCycleStatus(
+        mode=mode,
+        mode_label=_EQUIVALENT_MODE_LABELS[mode],
+        support_label="系统级等效可运行",
+        reference_solver_mode=_latest_text(frame, "reference_solver_mode") or "--",
+        property_fluid=_latest_text(frame, "property_fluid") or "--",
+        solved_scope="液体侧温度/流量、控制保护、等效换热量与压缩机功率已求解",
+        unresolved_scope=unresolved_scope,
+        system_quantities=system_quantities,
+        architecture_quantities=tuple(architecture),
+    )
 
 
 def _format_number(value: float | None, digits: int) -> str:
@@ -189,17 +593,107 @@ def _scenario_from_batch_or_selection(
     return batch.scenario_id if batch is not None else selected_scenario_id
 
 
-def _overview_fields(
+def _cycle_refrigerant_summary(
     config: SimulationConfig,
-    scenario_id: ScenarioId | None,
-) -> tuple[OverviewField, ...]:
+    coolant_short: str,
+) -> tuple[str, str, str, float, str]:
+    """Return mode-aware refrigerant and charge facts for the overview.
+
+    System-equivalent modes retain mode-specific architecture facts while the
+    transient reference solve uses the top-level component baseline.  Keeping
+    both facts explicit prevents nominal architecture data from being mistaken
+    for independently solved refrigerant circuits or local compositions.
+    """
+
+    mode = config.cycle.mode
+    cycle_detail = {
+        RefrigerationCycleMode.SINGLE_STAGE: "单级完整瞬态",
+        RefrigerationCycleMode.PARALLEL_DUAL_CIRCUIT: (
+            "双独立回路 / 系统级等效可运行"
+        ),
+        RefrigerationCycleMode.TWO_STAGE_COMPRESSION: "双级集总动态",
+        RefrigerationCycleMode.ECONOMIZED_VAPOR_INJECTION: (
+            "喷气增焓 / 系统级等效可运行"
+        ),
+        RefrigerationCycleMode.CASCADE: "复叠 / 系统级等效可运行",
+        RefrigerationCycleMode.AUTO_CASCADE: (
+            "自复叠组分架构 / 系统级等效可运行"
+        ),
+        RefrigerationCycleMode.TRANSCRITICAL_CO2: (
+            "R744 喷射器开启 / 条件不支持"
+            if config.cycle.transcritical_co2.ejector_enabled
+            else "R744 亚临界参考包络 / 系统级等效可运行"
+        ),
+    }[mode]
+
+    if mode == RefrigerationCycleMode.CASCADE:
+        cascade = config.cycle.cascade
+        total_charge_kg = (
+            cascade.high_stage_charge_kg + cascade.low_stage_charge_kg
+        )
+        return (
+            (
+                f"HT {cascade.high_stage_refrigerant_name} / "
+                f"LT {cascade.low_stage_refrigerant_name} / {coolant_short}"
+            ),
+            f"高温级/低温级名义独立库存 · {cycle_detail}",
+            (
+                f"HT={cascade.high_stage_refrigerant_name};"
+                f"LT={cascade.low_stage_refrigerant_name}"
+            ),
+            total_charge_kg,
+            (
+                f"HT {cascade.high_stage_charge_kg:.3f} kg + "
+                f"LT {cascade.low_stage_charge_kg:.3f} kg；架构名义量，非等效参考库存"
+            ),
+        )
+
+    if mode == RefrigerationCycleMode.AUTO_CASCADE:
+        auto_cascade = config.cycle.auto_cascade
+        components = auto_cascade.mixture.components
+        fractions = auto_cascade.mixture.overall_mass_fractions
+        composition = " + ".join(
+            f"{name} {fraction:.0%}"
+            for name, fraction in zip(components, fractions, strict=True)
+        )
+        return (
+            f"{composition} / {coolant_short}",
+            f"二元总组成（质量分数） · {cycle_detail}",
+            ";".join(
+                f"{name}={fraction:.9g}"
+                for name, fraction in zip(components, fractions, strict=True)
+            ),
+            auto_cascade.total_charge_kg,
+            "架构名义总充注；局部气/液组成未求解，非等效参考库存",
+        )
+
+    if mode == RefrigerationCycleMode.PARALLEL_DUAL_CIRCUIT:
+        parallel = config.cycle.parallel_dual_circuit
+        total_charge_kg = parallel.circuit_count * parallel.per_circuit_charge_kg
+        return (
+            f"{config.refrigerant.name} ×{parallel.circuit_count} / {coolant_short}",
+            f"各回路同冷媒、名义独立库存 · {cycle_detail}",
+            config.refrigerant.name,
+            total_charge_kg,
+            (
+                f"每回路 {parallel.per_circuit_charge_kg:.3f} kg × "
+                f"{parallel.circuit_count}；架构名义量，非等效参考库存"
+            ),
+        )
+
+    if mode == RefrigerationCycleMode.TRANSCRITICAL_CO2:
+        r744_reference = load_preset(
+            PresetId.R744_MEG40_SUBCRITICAL_PROPERTY_ONLY_V1
+        ).refrigerant
+        return (
+            f"R744 (CO₂) / {coolant_short}",
+            f"物性与冷媒边界由亚临界参考预设接管 · {cycle_detail}",
+            "R744",
+            r744_reference.charge_kg,
+            "R744 亚临界参考预设库存；不是跨临界最优充注结论",
+        )
+
     matched = match_preset(config)
-    coolant_name = config.coolant.name.upper()
-    coolant_short = (
-        "MEG40"
-        if "MEG[0.40]" in coolant_name
-        else config.coolant.name.removeprefix("INCOMP::")
-    )
     if matched is None:
         refrigerant_value = f"{config.refrigerant.name} / {coolant_short}"
         refrigerant_detail = "自定义/已修改配置"
@@ -210,6 +704,35 @@ def _overview_fields(
         refrigerant_detail = (
             "物性候选" if matched.calibration_kind == "property_only" else "合成约束预设"
         )
+    return (
+        refrigerant_value,
+        f"{refrigerant_detail} · {cycle_detail}",
+        config.refrigerant.name,
+        config.refrigerant.charge_kg,
+        "配置一致性约束",
+    )
+
+
+def _overview_fields(
+    config: SimulationConfig,
+    scenario_id: ScenarioId | None,
+    *,
+    cycle_summary_config: SimulationConfig | None = None,
+) -> tuple[OverviewField, ...]:
+    cycle_config = cycle_summary_config or config
+    coolant_name = cycle_config.coolant.name.upper()
+    coolant_short = (
+        "MEG40"
+        if "MEG[0.40]" in coolant_name
+        else cycle_config.coolant.name.removeprefix("INCOMP::")
+    )
+    (
+        refrigerant_value,
+        refrigerant_detail,
+        refrigerant_raw_value,
+        charge_kg,
+        charge_detail,
+    ) = _cycle_refrigerant_summary(cycle_config, coolant_short)
     scenario_name = scenario_display_name(scenario_id) if scenario_id is not None else "未选择"
     scenario_key = scenario_id.value if scenario_id is not None else _MISSING
     setpoint_c = config.tank.setpoint_k - 273.15
@@ -234,18 +757,18 @@ def _overview_fields(
         ),
         OverviewField(
             "refrigerant",
-            "冷媒/整机预设",
+            "冷媒/循环配置",
             refrigerant_value,
             detail=refrigerant_detail,
-            raw_value=config.refrigerant.name,
+            raw_value=refrigerant_raw_value,
         ),
         OverviewField(
             "charge",
             "总充注量",
-            f"{config.refrigerant.charge_kg:.3f}",
+            f"{charge_kg:.3f}",
             "kg",
-            detail="配置一致性约束",
-            raw_value=config.refrigerant.charge_kg,
+            detail=charge_detail,
+            raw_value=charge_kg,
         ),
         OverviewField(
             "setpoint",
@@ -384,8 +907,28 @@ def _key_statuses(
         ),
     )
     level: EvidenceLevel = "within" if completed else "incomplete"
+    system_equivalent = is_system_equivalent_cycle_frame(frame)
+    unresolved_labels = {
+        "low_pressure": "真实低压点位",
+        "high_pressure": "真实高压点位",
+        "superheat": "真实过热度（SH_calc）",
+        "subcool": "真实过冷度（SC_calc）",
+    }
     statuses: list[KeyStatus] = []
     for key, label, column, converter, unit, digits in specifications:
+        if system_equivalent and key in unresolved_labels:
+            statuses.append(
+                KeyStatus(
+                    key,
+                    unresolved_labels[key],
+                    "未求解",
+                    "",
+                    "not_solved",
+                    (),
+                    "unassessed",
+                )
+            )
+            continue
         raw_value = _latest(frame, column)
         value = (
             None
@@ -442,6 +985,13 @@ def _active_alarms(frame: pd.DataFrame) -> set[str]:
     return {item.strip() for item in value.split(",") if item.strip()}
 
 
+def _model_state_limited(result: SimulationResult) -> bool:
+    event_codes = {event.code for event in result.events}
+    return bool(event_codes & _MODEL_STATE_LIMIT_EVENT_CODES) or bool(
+        result.summary.get("model_state_limit_active", False)
+    )
+
+
 def _protection_statuses(
     config: SimulationConfig,
     result: SimulationResult | None,
@@ -482,8 +1032,34 @@ def _protection_statuses(
     else:
         event_codes = {event.code for event in result.events}
         active_alarms = _active_alarms(result.time_series)
+        system_equivalent = is_system_equivalent_cycle_frame(result.time_series)
         basic = []
         for key, label, codes in definitions:
+            if system_equivalent and key in {"high_pressure", "low_pressure"}:
+                reference_history = tuple(
+                    f"reference_{code}"
+                    for code in codes
+                    if f"reference_{code}" in event_codes
+                )
+                detail = (
+                    "当前循环的真实压力未求解，无法判定该压力保护状态。"
+                )
+                if reference_history:
+                    detail += (
+                        "参考求解器曾触发："
+                        f"{'、'.join(reference_history)}；"
+                        "该事件不能替代所选循环的真实保护判定。"
+                    )
+                basic.append(
+                    ProtectionStatus(
+                        key,
+                        label,
+                        "不可判定",
+                        "unassessed",
+                        detail,
+                    )
+                )
+                continue
             active = tuple(code for code in codes if code in active_alarms)
             historical = tuple(code for code in codes if code in event_codes)
             history_detail = (
@@ -501,6 +1077,20 @@ def _protection_statuses(
                         "已触发" if trip else "出现预警",
                         "risk" if trip else "attention",
                         "；".join(detail_parts),
+                    )
+                )
+            elif completed and historical:
+                trip = any(
+                    code.endswith("_trip") or code == "sensor_fault"
+                    for code in historical
+                )
+                basic.append(
+                    ProtectionStatus(
+                        key,
+                        label,
+                        "曾触发（已解除）" if trip else "曾预警（已解除）",
+                        "attention",
+                        history_detail,
                     )
                 )
             elif completed:
@@ -727,8 +1317,21 @@ def _kpis(
         ) + (KpiStatus("energy", "压缩机能耗估计", _MISSING, "kWh", None, "unassessed"),)
 
     level: EvidenceLevel = "within" if completed else "incomplete"
+    system_equivalent = is_system_equivalent_cycle_frame(result.time_series)
     items: list[KpiStatus] = []
     for key, label, summary_key, unit, digits, converter in definitions:
+        if system_equivalent and key == "high_pressure_peak":
+            items.append(
+                KpiStatus(
+                    key,
+                    "真实压力峰值（高压）",
+                    "未求解",
+                    "",
+                    None,
+                    "unassessed",
+                )
+            )
+            continue
         raw = _finite_float(result.summary.get(summary_key))
         value = None if raw is None else _finite_float(converter(raw))
         items.append(
@@ -781,17 +1384,28 @@ def build_overview_snapshot(
     selected_label: str | None = None,
     selected_scenario_id: ScenarioId | None = None,
     display_units: DisplayUnits | None = None,
+    cycle_summary_config: SimulationConfig | None = None,
 ) -> OverviewSnapshot:
     """Build a dashboard snapshot without mutating config, batch, or results.
 
     ``selected_scenario_id`` is only a pre-run navigation hint.  If a saved
     batch exists, its actual scenario always wins.  ``selected_label`` chooses
     a run within that batch; otherwise the first saved run is used.
+
+    ``cycle_summary_config`` affects only the header's refrigerant and charge
+    facts.  Saved states, protection assessment and KPIs continue to use
+    ``config``.  The web overview uses this narrow override whenever the current
+    editable configuration differs from the archived configuration that produced
+    the saved evidence.
     """
 
     units, legacy_units = _resolved_display_units(display_units)
     scenario_id = _scenario_from_batch_or_selection(batch, selected_scenario_id)
-    fields = _overview_fields(config, scenario_id)
+    fields = _overview_fields(
+        config,
+        scenario_id,
+        cycle_summary_config=cycle_summary_config,
+    )
     if batch is None or not batch.runs:
         return OverviewSnapshot(
             fields=fields,
@@ -859,7 +1473,11 @@ def build_overview_snapshot(
     conclusion, conclusion_level = _assessment_conclusion(assessment, completed)
     if completed:
         state: RunState = "complete"
-        run_label = "已完成"
+        run_label = (
+            "模型受限"
+            if _model_state_limited(result)
+            else "已完成"
+        )
     elif frame.empty:
         state = "failed"
         run_label = "运行失败"
@@ -904,6 +1522,8 @@ def build_overview_snapshot(
 
 
 __all__ = [
+    "EquivalentCycleQuantity",
+    "EquivalentCycleStatus",
     "EvidenceLevel",
     "KeyStatus",
     "KpiStatus",
@@ -912,5 +1532,8 @@ __all__ = [
     "OverviewSnapshot",
     "ProtectionStatus",
     "RunState",
+    "build_equivalent_cycle_status",
     "build_overview_snapshot",
+    "cycle_support_level_from_frame",
+    "is_system_equivalent_cycle_frame",
 ]

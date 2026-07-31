@@ -310,6 +310,21 @@ class AdversarialCycleInterpretationTests(unittest.TestCase):
         self.assertIn("模型下边界", assessment.status)
         self.assertIn("不作为精确物理预测", assessment.status)
 
+    def test_condenser_approach_uses_independent_heat_sink_not_tank_ambient(self) -> None:
+        self.config.ambient_temperature_k = 303.15
+        self.config.condenser_sink_temperature_k = 283.15
+        frame = self._frame()
+        frame["condenser_outlet_temperature_k"] = 288.15
+        frame["superheat_k"] = 5.0
+
+        assessment = assess_cycle_physical_plausibility(frame, self.config)
+
+        self.assertTrue(assessment.passed, assessment.status)
+        self.assertAlmostEqual(
+            assessment.sustained_minimum_condenser_approach_k,
+            5.0,
+        )
+
     def test_recovered_low_superheat_events_survive_sparse_saved_grid(self) -> None:
         frame = self._frame()
         frame["condenser_outlet_temperature_k"] = (

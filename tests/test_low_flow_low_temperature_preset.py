@@ -99,6 +99,10 @@ class LowFlowLowTemperaturePresetTests(unittest.TestCase):
 
         self.assertTrue(protected.diagnostics.success)
         self.assertTrue(unprotected.diagnostics.success)
+        self.assertNotIn(
+            "numerical_quality_gate_stop",
+            {event.code for result in (protected, unprotected) for event in result.events},
+        )
         flow_step_time = next(
             event.time_s
             for event in protected.events

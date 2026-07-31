@@ -21,6 +21,8 @@ class UiTests(unittest.TestCase):
                 "setpoint_c": 18.0,
                 "initial_c": 29.0,
                 "ambient_c": 31.0,
+                "independent_condenser_sink": True,
+                "condenser_sink_c": 12.0,
                 "duration_s": 900.0,
             },
         )
@@ -32,7 +34,38 @@ class UiTests(unittest.TestCase):
         self.assertAlmostEqual(updated.tank.setpoint_k, 291.15)
         self.assertAlmostEqual(updated.tank.initial_temperature_k, 302.15)
         self.assertAlmostEqual(updated.ambient_temperature_k, 304.15)
+        self.assertAlmostEqual(updated.condenser_sink_temperature_k, 285.15)
+        self.assertAlmostEqual(updated.effective_condenser_sink_temperature_k, 285.15)
         self.assertEqual(updated.solver.duration_s, 900.0)
+
+    def test_condenser_sink_can_follow_ambient_or_be_independent(self) -> None:
+        source = default_config()
+        self.assertIsNone(source.condenser_sink_temperature_k)
+        self.assertEqual(
+            source.effective_condenser_sink_temperature_k,
+            source.ambient_temperature_k,
+        )
+
+        independent = apply_engineering_inputs(
+            source,
+            {
+                "ambient_c": 35.0,
+                "independent_condenser_sink": True,
+                "condenser_sink_c": 10.0,
+            },
+        )
+        self.assertAlmostEqual(independent.ambient_temperature_k, 308.15)
+        self.assertAlmostEqual(independent.effective_condenser_sink_temperature_k, 283.15)
+
+        linked = apply_engineering_inputs(
+            independent,
+            {"independent_condenser_sink": False},
+        )
+        self.assertIsNone(linked.condenser_sink_temperature_k)
+        self.assertAlmostEqual(
+            linked.effective_condenser_sink_temperature_k,
+            linked.ambient_temperature_k,
+        )
 
     def test_liquid_topology_inputs_are_applied_atomically(self) -> None:
         source = default_config()
@@ -325,6 +358,128 @@ class UiTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(by_name[name]["应用后"], after_value)
                 self.assertEqual(by_name[name]["单位"], unit)
+
+    def test_architecture_specific_inputs_apply_atomically(self) -> None:
+        before = default_config()
+        after = apply_engineering_inputs(
+            before,
+            {
+                "cycle_mode": "auto_cascade",
+                "cascade_high_stage_refrigerant": "R448A",
+                "cascade_low_stage_refrigerant": "R508B",
+                "cascade_high_stage_charge_kg": 1.4,
+                "cascade_low_stage_charge_kg": 0.7,
+                "auto_cascade_components": ("R134a", "R23"),
+                "auto_cascade_mass_fractions": (0.6, 0.4),
+                "auto_cascade_fixed_composition_reference": "R441A",
+                "auto_cascade_total_charge_kg": 1.5,
+                "auto_cascade_separator_volume_l": 3.0,
+                "auto_cascade_separator_efficiency_percent": 92.0,
+                "auto_cascade_internal_hx_ua_w_k": 900.0,
+                "auto_cascade_internal_hx_wall_capacity_kj_k": 18.0,
+                "evi_intermediate_pressure_ratio": 1.1,
+                "evi_nominal_injection_percent": 22.0,
+                "evi_flash_tank_volume_l": 2.5,
+                "evi_economizer_ua_w_k": 650.0,
+                "parallel_circuit_count": 2,
+                "parallel_lead_lag_rotation_s": 1800.0,
+                "parallel_per_circuit_charge_kg": 1.1,
+                "co2_high_side_pressure_mpa": 9.5,
+                "co2_gas_cooler_approach_k": 7.0,
+                "co2_receiver_volume_l": 3.5,
+                "co2_ejector_enabled": True,
+            },
+        )
+
+        self.assertEqual(after.cycle.mode.value, "auto_cascade")
+        self.assertEqual(after.cycle.cascade.high_stage_refrigerant_name, "R448A")
+        self.assertEqual(after.cycle.cascade.low_stage_refrigerant_name, "R508B")
+        self.assertAlmostEqual(after.cycle.cascade.high_stage_charge_kg, 1.4)
+        self.assertAlmostEqual(after.cycle.cascade.low_stage_charge_kg, 0.7)
+        self.assertEqual(after.cycle.auto_cascade.mixture.components, ("R134a", "R23"))
+        self.assertEqual(
+            after.cycle.auto_cascade.mixture.overall_mass_fractions,
+            (0.6, 0.4),
+        )
+        self.assertEqual(
+            after.cycle.auto_cascade.fixed_composition_reference_name,
+            "R441A",
+        )
+        self.assertAlmostEqual(after.cycle.auto_cascade.total_charge_kg, 1.5)
+        self.assertAlmostEqual(
+            after.cycle.auto_cascade.phase_separator_volume_m3,
+            0.003,
+        )
+        self.assertAlmostEqual(
+            after.cycle.auto_cascade.phase_separator_efficiency,
+            0.92,
+        )
+        self.assertAlmostEqual(
+            after.cycle.auto_cascade.internal_hx_wall_capacity_j_k,
+            18_000.0,
+        )
+        self.assertAlmostEqual(
+            after.cycle.economized_vapor_injection.intermediate_pressure_ratio,
+            1.1,
+        )
+        self.assertAlmostEqual(
+            after.cycle.economized_vapor_injection.nominal_injection_fraction,
+            0.22,
+        )
+        self.assertAlmostEqual(
+            after.cycle.economized_vapor_injection.flash_tank_volume_m3,
+            0.0025,
+        )
+        self.assertAlmostEqual(
+            after.cycle.economized_vapor_injection.economizer_ua_w_k,
+            650.0,
+        )
+        self.assertEqual(after.cycle.parallel_dual_circuit.circuit_count, 2)
+        self.assertAlmostEqual(
+            after.cycle.parallel_dual_circuit.lead_lag_rotation_s,
+            1800.0,
+        )
+        self.assertAlmostEqual(
+            after.cycle.parallel_dual_circuit.per_circuit_charge_kg,
+            1.1,
+        )
+        self.assertAlmostEqual(
+            after.cycle.transcritical_co2.high_side_pressure_setpoint_pa,
+            9.5e6,
+        )
+        self.assertAlmostEqual(
+            after.cycle.transcritical_co2.gas_cooler_outlet_approach_k,
+            7.0,
+        )
+        self.assertAlmostEqual(
+            after.cycle.transcritical_co2.receiver_volume_m3,
+            0.0035,
+        )
+        self.assertTrue(after.cycle.transcritical_co2.ejector_enabled)
+
+        by_name = {
+            row["参数"]: row
+            for row in engineering_config_change_rows(before, after)
+        }
+        expected_change_units = {
+            "自复叠固定组成物性参考": "—",
+            "自复叠内部换热器壁面热容": "kJ/K",
+            "喷气增焓中间压力倍率": "×几何平均压力",
+            "喷气增焓名义喷气比例": "—",
+            "喷气增焓闪蒸罐容积": "L",
+            "喷气增焓经济器 UA": "W/K",
+            "并联主从轮换周期": "s",
+            "并联单回路充注量": "kg",
+            "跨临界 CO₂ 高侧设定": "MPa(a)",
+            "跨临界 CO₂ 气体冷却器出口端差": "℃",
+            "跨临界 CO₂ 低压接收器容积": "L",
+            "跨临界 CO₂ 喷射器架构": "—",
+        }
+        for name, unit in expected_change_units.items():
+            with self.subTest(change_row=name):
+                self.assertIn(name, by_name)
+                self.assertEqual(by_name[name]["单位"], unit)
+        self.assertEqual(before.cycle.mode.value, "single_stage")
 
 
 if __name__ == "__main__":

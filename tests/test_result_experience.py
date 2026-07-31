@@ -7,6 +7,7 @@ from streamlit.testing.v1 import AppTest
 
 from liquid_cooling_sim.config import ScenarioId, SimulationConfig, default_config
 from liquid_cooling_sim.engine import EventRecord, SimulationResult, SolverDiagnostics
+from liquid_cooling_sim.scenarios import ScenarioBatchResult, build_scenario_specs
 
 
 def by_label(elements, label):
@@ -37,7 +38,19 @@ def synthetic_result(
             "compressor_speed_target_fraction": [0.65, 0.75, 0.85],
             "pid_output": [0.3, 0.4, 0.5],
             "load_power_w": [2000.0, 3000.0, 4000.0],
+            "load_to_coolant_heat_w": [1800.0, 2700.0, 3600.0],
+            "coolant_to_evaporator_heat_w": [1900.0, 2800.0, 3500.0],
             "evaporator_heat_w": [2100.0, 2600.0, 3200.0],
+            "compressor_refrigerant_power_w": [500.0, 600.0, 700.0],
+            "condenser_refrigerant_heat_w": [2500.0, 3150.0, 3900.0],
+            "condenser_air_heat_w": [2400.0, 3050.0, 3800.0],
+            "ambient_tank_heat_w": [10.0, 10.0, 10.0],
+            "heater_output_w": [0.0, 0.0, 0.0],
+            "load_storage_power_w": [200.0, 300.0, 400.0],
+            "tank_storage_power_w": [-90.0, -90.0, 110.0],
+            "evaporator_wall_storage_power_w": [-200.0, 200.0, 300.0],
+            "refrigerant_storage_power_w": [100.0, 50.0, 0.0],
+            "condenser_wall_storage_power_w": [100.0, 100.0, 100.0],
             "compressor_request": [True] * count,
             "compressor_running": [True] * count,
             "compressor_request_blocked": [False, True, False],
@@ -139,6 +152,507 @@ class ParameterFeedbackTests(unittest.TestCase):
 
 
 class ResultUnitsAndReportPageTests(unittest.TestCase):
+    def test_legacy_partial_last_batch_is_quarantined_from_complete_results(
+        self,
+    ) -> None:
+        config = default_config()
+        specs = build_scenario_specs(config, ScenarioId.COMPRESSOR_LOCKOUT)
+        first_spec = specs[0]
+        self.assertIsNotNone(first_spec.label)
+        label = first_spec.label
+        partial_batch = ScenarioBatchResult(
+            ScenarioId.COMPRESSOR_LOCKOUT,
+            {label: synthetic_result()},
+            pd.DataFrame({"case": [label], "success": [True]}),
+            {label: first_spec},
+        )
+
+        app = AppTest.from_file("app.py", default_timeout=30)
+        app.session_state["config_json"] = config.model_dump_json()
+        app.session_state["last_batch"] = partial_batch
+        app.session_state["last_batch_config_json"] = config.model_dump_json()
+        app.session_state["last_batch_metadata"] = {}
+        app.run()
+
+        self.assertEqual(app.exception, [])
+        self.assertNotIn(
+            "完整结果 ZIP",
+            {item.label for item in app.download_button},
+        )
+
+        by_label(app.button, "时序曲线").click().run()
+
+        self.assertEqual(app.exception, [])
+        self.assertNotIn("KPI 对比", {item.value for item in app.subheader})
+        self.assertTrue(
+            any("批次不完整" in item.value for item in app.error)
+        )
+
+        by_label(app.radio, "页面").set_value("解读报告").run()
+
+        self.assertEqual(app.exception, [])
+        self.assertFalse(
+            any("Markdown" in item.label for item in app.download_button)
+        )
+        self.assertTrue(
+            any("批次不完整" in item.value for item in app.error)
+        )
+
+    def test_interrupted_multi_case_run_checkpoints_completed_cases(self) -> None:
+        config = default_config()
+        config.solver.duration_s = 3.14159
+        config.solver.output_period_s = 1.0
+
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            side_effect=[
+                synthetic_result(),
+                RuntimeError("synthetic interruption after first case"),
+            ],
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = config.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.selectbox, "选择场景").set_value(
+                ScenarioId.COMPRESSOR_LOCKOUT
+            ).run()
+            by_label(app.button, "运行所选场景").click().run()
+
+        self.assertTrue(
+            any(
+                "synthetic interruption after first case" in str(item.value)
+                for item in app.exception
+            )
+        )
+        checkpoint = app.session_state["_batch_checkpoint"]
+        self.assertEqual(
+            checkpoint["scenario_id"],
+            ScenarioId.COMPRESSOR_LOCKOUT.value,
+        )
+        self.assertEqual(checkpoint["completed_cases"], 1)
+        self.assertEqual(checkpoint["total_cases"], 3)
+        self.assertEqual(len(checkpoint["batch"].runs), 1)
+
+        app.run()
+
+        self.assertEqual(app.exception, [])
+        self.assertTrue(
+            any("已保存 1/3" in item.value for item in app.warning)
+        )
+        self.assertIn(
+            "继续未完成批次",
+            {item.label for item in app.button},
+        )
+
+    def test_interruption_before_first_case_records_zero_case_checkpoint(
+        self,
+    ) -> None:
+        config = default_config()
+        config.solver.duration_s = 3.14150
+        config.solver.output_period_s = 1.0
+
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            side_effect=RuntimeError("synthetic interruption before first case"),
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = config.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.selectbox, "选择场景").set_value(
+                ScenarioId.COMPRESSOR_LOCKOUT
+            ).run()
+            by_label(app.button, "运行所选场景").click().run()
+
+        app.run()
+
+        self.assertEqual(app.exception, [])
+        checkpoint = app.session_state["_batch_checkpoint"]
+        self.assertEqual(checkpoint["completed_cases"], 0)
+        self.assertEqual(checkpoint["total_cases"], 3)
+        self.assertEqual(len(checkpoint["batch"].runs), 0)
+        self.assertIsNone(app.session_state["last_batch"])
+        self.assertTrue(
+            any("已保存 0/3" in item.value for item in app.warning)
+        )
+        self.assertIn(
+            "继续未完成批次",
+            {item.label for item in app.button},
+        )
+
+    def test_interrupted_rerun_hides_old_kpis_and_resumes_from_saved_cases(
+        self,
+    ) -> None:
+        original_config = default_config()
+        original_config.solver.duration_s = 3.14151
+        original_config.solver.output_period_s = 1.0
+
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            return_value=synthetic_result(),
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = original_config.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.selectbox, "选择场景").set_value(
+                ScenarioId.COMPRESSOR_LOCKOUT
+            ).run()
+            by_label(app.button, "运行所选场景").click().run()
+
+        old_batch = app.session_state["last_batch"]
+        old_run_id = app.session_state["last_batch_metadata"]["run_id"]
+
+        rerun_config = original_config.model_copy(deep=True)
+        rerun_config.solver.duration_s = 3.14152
+        app.session_state["config_json"] = rerun_config.model_dump_json()
+        app.run()
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            side_effect=[
+                synthetic_result(),
+                RuntimeError("synthetic interrupted replacement batch"),
+            ],
+        ):
+            by_label(app.button, "运行所选场景").click().run()
+
+        app.run()
+
+        self.assertEqual(app.exception, [])
+        self.assertIsNone(app.session_state["last_batch"])
+        self.assertNotIn("KPI 对比", {item.value for item in app.subheader})
+        checkpoint = app.session_state["_batch_checkpoint"]
+        self.assertEqual(checkpoint["completed_cases"], 1)
+        self.assertIs(
+            app.session_state["_previous_batch_archive"]["batch"],
+            old_batch,
+        )
+        self.assertIn(
+            "恢复上一次完整结果（保留未完成检查点）",
+            {item.label for item in app.button},
+        )
+
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            side_effect=[synthetic_result(), synthetic_result()],
+        ) as resumed_run:
+            by_label(app.button, "继续未完成批次").click().run()
+
+        self.assertEqual(app.exception, [])
+        self.assertEqual(resumed_run.call_count, 2)
+        self.assertEqual(len(app.session_state["last_batch"].runs), 3)
+        self.assertNotEqual(
+            app.session_state["last_batch_metadata"]["run_id"],
+            old_run_id,
+        )
+        self.assertNotIn(
+            "_batch_checkpoint",
+            app.session_state.filtered_state,
+        )
+        self.assertNotIn(
+            "_previous_batch_archive",
+            app.session_state.filtered_state,
+        )
+
+    def test_complete_checkpoint_is_promoted_without_recomputing(self) -> None:
+        config = default_config()
+        config.solver.duration_s = 3.14153
+        config.solver.output_period_s = 1.0
+
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            return_value=synthetic_result(),
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = config.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.button, "运行所选场景").click().run()
+
+        completed_batch = app.session_state["last_batch"]
+        old_run_id = app.session_state["last_batch_metadata"]["run_id"]
+        app.session_state["_batch_checkpoint"] = {
+            "scenario_id": ScenarioId.STARTUP_COOLDOWN.value,
+            "config_json": config.model_dump_json(),
+            "completed_cases": 1,
+            "total_cases": 1,
+            "batch": completed_batch,
+        }
+        app.session_state["last_batch"] = None
+        app.session_state["last_batch_config_json"] = None
+        app.session_state["last_batch_metadata"] = {}
+
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+        ) as unexpected_run:
+            app.run()
+
+        self.assertEqual(app.exception, [])
+        self.assertIs(app.session_state["last_batch"], completed_batch)
+        self.assertEqual(unexpected_run.call_count, 0)
+        self.assertNotEqual(
+            app.session_state["last_batch_metadata"]["run_id"],
+            old_run_id,
+        )
+        self.assertNotIn(
+            "_batch_checkpoint",
+            app.session_state.filtered_state,
+        )
+
+    def test_complete_checkpoint_must_match_the_current_scenario_matrix(
+        self,
+    ) -> None:
+        config = default_config()
+        config.solver.duration_s = 3.14154
+        config.solver.output_period_s = 1.0
+
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            return_value=synthetic_result(),
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = config.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.selectbox, "选择场景").set_value(
+                ScenarioId.COMPRESSOR_LOCKOUT
+            ).run()
+            by_label(app.button, "运行所选场景").click().run()
+
+        full_batch = app.session_state["last_batch"]
+        first_label = next(iter(full_batch.runs))
+        undersized_batch = ScenarioBatchResult(
+            ScenarioId.COMPRESSOR_LOCKOUT,
+            {first_label: full_batch.runs[first_label]},
+            full_batch.comparison.iloc[:1].copy(),
+            {first_label: full_batch.specs[first_label]},
+        )
+        app.session_state["_batch_checkpoint"] = {
+            "scenario_id": ScenarioId.COMPRESSOR_LOCKOUT.value,
+            "config_json": config.model_dump_json(),
+            "completed_cases": 1,
+            "total_cases": 1,
+            "batch": undersized_batch,
+        }
+        app.session_state["last_batch"] = None
+        app.session_state["last_batch_config_json"] = None
+        app.session_state["last_batch_metadata"] = {}
+
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+        ) as unexpected_run:
+            app.run()
+
+        self.assertEqual(app.exception, [])
+        self.assertIsNone(app.session_state["last_batch"])
+        self.assertEqual(unexpected_run.call_count, 0)
+        self.assertIn(
+            "_batch_checkpoint",
+            app.session_state.filtered_state,
+        )
+
+    def test_invalid_batch_metadata_cannot_crash_the_dashboard(self) -> None:
+        config = default_config()
+        config.solver.duration_s = 3.14155
+        config.solver.output_period_s = 1.0
+
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            return_value=synthetic_result(),
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = config.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.button, "运行所选场景").click().run()
+
+        app.session_state["last_batch_metadata"] = None
+        app.run()
+
+        self.assertEqual(app.exception, [])
+        self.assertIsNotNone(app.session_state["last_batch"])
+
+    def test_toolbar_cannot_bypass_low_flow_protection_disable_confirmation(
+        self,
+    ) -> None:
+        app = AppTest.from_file("app.py", default_timeout=30).run()
+        by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+        by_label(app.selectbox, "选择场景").set_value(
+            ScenarioId.LOW_FLOW_FREEZE
+        ).run()
+
+        toolbar_run = by_label(app.button, "运行仿真")
+        risk_confirmation = by_label(
+            app.checkbox,
+            "我确认本次运行仅用于保护禁用风险分析",
+        )
+
+        self.assertEqual(app.exception, [])
+        self.assertTrue(toolbar_run.disabled)
+        self.assertTrue(by_label(app.button, "运行所选场景").disabled)
+
+        risk_confirmation.set_value(True).run()
+
+        self.assertFalse(by_label(app.button, "运行所选场景").disabled)
+        self.assertTrue(by_label(app.button, "运行仿真").disabled)
+
+    def test_risk_confirmation_is_consumed_after_each_batch_start(self) -> None:
+        config = default_config()
+        config.solver.duration_s = 3.14159
+        config.solver.output_period_s = 1.0
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            return_value=synthetic_result(),
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = config.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.selectbox, "选择场景").set_value(
+                ScenarioId.LOW_FLOW_FREEZE
+            ).run()
+            by_label(
+                app.checkbox,
+                "我确认本次运行仅用于保护禁用风险分析",
+            ).set_value(True).run()
+            by_label(app.button, "运行所选场景").click().run()
+
+        self.assertEqual(app.exception, [])
+        self.assertFalse(
+            by_label(
+                app.checkbox,
+                "我确认本次运行仅用于保护禁用风险分析",
+            ).value
+        )
+        self.assertTrue(by_label(app.button, "运行所选场景").disabled)
+
+    def test_mismatched_checkpoint_requires_an_explicit_recovery_choice(
+        self,
+    ) -> None:
+        archived_config = default_config()
+        archived_config.solver.duration_s = 3.14156
+        archived_config.solver.output_period_s = 1.0
+
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            return_value=synthetic_result(),
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = archived_config.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.selectbox, "选择场景").set_value(
+                ScenarioId.COMPRESSOR_LOCKOUT
+            ).run()
+            by_label(app.button, "运行所选场景").click().run()
+
+        archived_batch = app.session_state["last_batch"]
+        archived_metadata = dict(app.session_state["last_batch_metadata"])
+        first_label = next(iter(archived_batch.runs))
+        partial_batch = ScenarioBatchResult(
+            ScenarioId.COMPRESSOR_LOCKOUT,
+            {first_label: archived_batch.runs[first_label]},
+            archived_batch.comparison.iloc[:1].copy(),
+            {first_label: archived_batch.specs[first_label]},
+        )
+        app.session_state["_batch_checkpoint"] = {
+            "scenario_id": ScenarioId.COMPRESSOR_LOCKOUT.value,
+            "config_json": archived_config.model_dump_json(),
+            "completed_cases": 1,
+            "total_cases": 3,
+            "batch": partial_batch,
+        }
+        app.session_state["_previous_batch_archive"] = {
+            "batch": archived_batch,
+            "config_json": archived_config.model_dump_json(),
+            "metadata": archived_metadata,
+        }
+        app.session_state["last_batch"] = None
+        app.session_state["last_batch_config_json"] = None
+        app.session_state["last_batch_metadata"] = {}
+
+        changed_config = archived_config.model_copy(deep=True)
+        changed_config.solver.duration_s = 3.14157
+        app.session_state["config_json"] = changed_config.model_dump_json()
+        app.run()
+
+        button_labels = {item.label for item in app.button}
+        self.assertEqual(app.exception, [])
+        self.assertTrue(
+            any("另一配置或场景" in item.value for item in app.warning)
+        )
+        self.assertIn("载入未完成批次配置", button_labels)
+        self.assertIn("放弃此未完成批次", button_labels)
+        self.assertIn(
+            "恢复上一次完整结果（保留未完成检查点）",
+            button_labels,
+        )
+        self.assertTrue(by_label(app.button, "运行所选场景").disabled)
+        self.assertIn(
+            "_batch_checkpoint",
+            app.session_state.filtered_state,
+        )
+
+        by_label(
+            app.button,
+            "恢复上一次完整结果（保留未完成检查点）",
+        ).click().run()
+
+        self.assertIs(app.session_state["last_batch"], archived_batch)
+        self.assertIn(
+            "_batch_checkpoint",
+            app.session_state.filtered_state,
+        )
+
+    def test_corrupt_previous_archive_is_not_restored_over_a_partial_checkpoint(
+        self,
+    ) -> None:
+        config = default_config()
+        config.solver.duration_s = 3.14158
+        app = AppTest.from_file("app.py", default_timeout=30)
+        app.session_state["config_json"] = config.model_dump_json()
+        app.session_state["_batch_checkpoint"] = {
+            "scenario_id": ScenarioId.STARTUP_COOLDOWN.value,
+            "config_json": config.model_dump_json(),
+            "completed_cases": 0,
+            "total_cases": 1,
+            "batch": ScenarioBatchResult(
+                ScenarioId.STARTUP_COOLDOWN,
+                {},
+                pd.DataFrame(),
+                {},
+            ),
+        }
+        app.session_state["_previous_batch_archive"] = {
+            "batch": ScenarioBatchResult(
+                ScenarioId.STARTUP_COOLDOWN,
+                {},
+                pd.DataFrame(),
+                {},
+            ),
+            "config_json": "{not-valid-json",
+            "metadata": {},
+        }
+        app.session_state["last_batch"] = None
+        app.session_state["last_batch_metadata"] = {}
+        app.run()
+        by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+
+        self.assertEqual(app.exception, [])
+        self.assertTrue(
+            any("旧完整结果归档损坏" in item.value for item in app.error)
+        )
+        self.assertNotIn(
+            "恢复上一次完整结果（保留未完成检查点）",
+            {item.label for item in app.button},
+        )
+        self.assertIn(
+            "_batch_checkpoint",
+            app.session_state.filtered_state,
+        )
+        self.assertIsNone(app.session_state["last_batch"])
+
     def test_sidebar_result_routes_render_only_the_selected_content_view(self) -> None:
         config = default_config()
         config.solver.duration_s = 2.0
@@ -196,6 +710,223 @@ class ResultUnitsAndReportPageTests(unittest.TestCase):
         self.assertIn("求解器与守恒诊断", diagnostic_subheaders)
         self.assertNotIn("离散事件时间线", diagnostic_subheaders)
         self.assertIs(app.session_state["last_batch"], original_batch)
+
+    def test_analysis_workbench_integrates_comparison_ph_energy_and_protection_views(
+        self,
+    ) -> None:
+        config = default_config()
+        config.solver.duration_s = 2.0
+        config.solver.output_period_s = 1.0
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            return_value=synthetic_result(),
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = config.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.selectbox, "选择场景").set_value(
+                ScenarioId.PID_COMPARE
+            ).run()
+            by_label(app.button, "运行所选场景").click().run()
+            by_label(app.button, "分析工作台").click().run()
+
+        self.assertEqual(app.exception, [])
+        self.assertIn("分析工作台", {item.value for item in app.header})
+        specs = [json.loads(item.proto.spec) for item in app.get("plotly_chart")]
+        titles = [item["layout"]["title"]["text"] for item in specs]
+        self.assertIn("批次工况对比 · 控制节点温度", titles)
+        self.assertTrue(any(title.startswith("制冷循环 P-h 轨迹") for title in titles))
+        energy_title = next(
+            title for title in titles if title.startswith("选定时刻能量流与储热")
+        )
+        self.assertIn("保护跳机边界裕量", titles)
+        self.assertEqual(by_label(app.selectbox, "批次对比变量").value, "control_temperature")
+        self.assertEqual(by_label(app.slider, "分析样本序号").value, 2)
+        comparison = next(
+            item
+            for item in specs
+            if item["layout"]["title"]["text"] == "批次工况对比 · 控制节点温度"
+        )
+        self.assertEqual(len(comparison["data"]), 3)
+        ph_initial = next(
+            item
+            for item in specs
+            if item["layout"]["title"]["text"].startswith("制冷循环 P-h 轨迹")
+        )
+        self.assertTrue(any(trace.get("name") == "当前状态点" for trace in ph_initial["data"]))
+        energy = next(
+            item
+            for item in specs
+            if item["layout"]["title"]["text"] == energy_title
+        )
+        self.assertEqual(energy["data"][0]["type"], "sankey")
+        self.assertGreater(len(energy["data"][0]["link"]["value"]), 0)
+        protection = next(
+            item
+            for item in specs
+            if item["layout"]["title"]["text"] == "保护跳机边界裕量"
+        )
+        self.assertEqual(protection["data"][0]["type"], "heatmap")
+
+        by_label(app.selectbox, "压力显示单位").set_value("MPa(a)").run()
+        by_label(app.selectbox, "比焓显示单位").set_value("Btu/lb").run()
+        by_label(app.slider, "分析样本序号").set_value(1).run()
+
+        self.assertEqual(app.exception, [])
+        converted = [
+            json.loads(item.proto.spec) for item in app.get("plotly_chart")
+        ]
+        ph = next(
+            item
+            for item in converted
+            if item["layout"]["title"]["text"].startswith("制冷循环 P-h 轨迹")
+        )
+        self.assertEqual(ph["layout"]["xaxis"]["title"]["text"], "比焓 / Btu·lb⁻¹")
+        self.assertEqual(ph["layout"]["yaxis"]["title"]["text"], "绝对压力 / MPa(a)")
+        self.assertIn("1 s", ph["layout"]["title"]["text"])
+
+    def test_analysis_workbench_without_a_batch_is_explicit(self) -> None:
+        app = AppTest.from_file("app.py", default_timeout=20).run()
+
+        by_label(app.button, "分析工作台").click().run()
+
+        self.assertEqual(app.exception, [])
+        self.assertIn("分析工作台", {item.value for item in app.header})
+        self.assertTrue(any("尚无仿真结果" in item.value for item in app.info))
+
+    def test_analysis_workbench_degrades_missing_panels_independently(self) -> None:
+        complete = synthetic_result()
+        config = default_config()
+        config.solver.duration_s = 2.0
+        config.solver.output_period_s = 1.0
+        config.load.rated_power_w = 4234.0
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            return_value=complete,
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = config.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.button, "运行所选场景").click().run()
+        stored_batch = app.session_state["last_batch"]
+        stored_result = next(iter(stored_batch.runs.values()))
+        stored_result.time_series.drop(
+            columns=[
+                "compressor_discharge_enthalpy_j_kg",
+                "condenser_air_heat_w",
+                "freeze_margin_k",
+            ],
+            inplace=True,
+        )
+        by_label(app.button, "分析工作台").click().run()
+
+        self.assertEqual(app.exception, [])
+        specs = [json.loads(item.proto.spec) for item in app.get("plotly_chart")]
+        comparison = next(
+            item
+            for item in specs
+            if item["layout"]["title"]["text"] == "批次工况对比 · 控制节点温度"
+        )
+        self.assertGreater(len(comparison["data"]), 0)
+        ph = next(
+            item
+            for item in specs
+            if item["layout"]["title"]["text"] == "制冷循环 P-h 轨迹"
+        )
+        self.assertEqual(ph["data"], [])
+        self.assertIn("缺少 P1–P4", ph["layout"]["annotations"][0]["text"])
+        energy = next(
+            item
+            for item in specs
+            if item["layout"]["title"]["text"] == "选定时刻能量流与储热"
+        )
+        self.assertEqual(energy["data"], [])
+        self.assertIn("缺少分级换热", energy["layout"]["annotations"][0]["text"])
+        protection = next(
+            item
+            for item in specs
+            if item["layout"]["title"]["text"] == "保护跳机边界裕量"
+        )
+        self.assertEqual(protection["data"][0]["type"], "heatmap")
+        self.assertEqual(
+            protection["data"][0]["y"],
+            ["高压", "低压", "低流量"],
+        )
+
+    def test_analysis_workbench_missing_time_field_is_an_explicit_error(self) -> None:
+        config = default_config()
+        config.solver.duration_s = 2.0
+        config.solver.output_period_s = 1.0
+        config.load.rated_power_w = 4242.0
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            return_value=synthetic_result(),
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = config.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.button, "运行所选场景").click().run()
+
+        stored_batch = app.session_state["last_batch"]
+        stored_result = next(iter(stored_batch.runs.values()))
+        stored_result.time_series.drop(columns="time_s", inplace=True)
+        by_label(app.button, "分析工作台").click().run()
+
+        self.assertEqual(app.exception, [])
+        self.assertTrue(
+            any("缺少 time_s 保存字段" in item.value for item in app.error)
+        )
+        self.assertEqual(app.slider, [])
+
+    def test_analysis_workbench_uses_archived_config_after_form_edits(self) -> None:
+        archived = default_config()
+        archived.solver.duration_s = 2.0
+        archived.solver.output_period_s = 1.0
+        archived.load.rated_power_w = 4321.0
+        archived.tank.setpoint_k = 293.15
+        archived.refrigerant.high_pressure_trip_pa = 2_200_000.0
+        result = synthetic_result()
+        result.time_series["tank_temperature_k"] = [294.15, 293.15, 292.15]
+        result.time_series["high_pressure_pa"] = [2_100_000.0, 2_200_000.0, 2_300_000.0]
+        with patch(
+            "liquid_cooling_sim.engine.SimulationEngine.run",
+            return_value=result,
+        ):
+            app = AppTest.from_file("app.py", default_timeout=30)
+            app.session_state["config_json"] = archived.model_dump_json()
+            app.run()
+            by_label(app.radio, "页面").set_value("六场景动态仿真").run()
+            by_label(app.button, "运行所选场景").click().run()
+
+        current = archived.model_copy(deep=True)
+        current.tank.setpoint_k = 300.15
+        current.refrigerant.high_pressure_trip_pa = 3_000_000.0
+        app.session_state["config_json"] = current.model_dump_json()
+        app.run()
+        by_label(app.button, "分析工作台").click().run()
+        by_label(app.selectbox, "批次对比变量").set_value(
+            "temperature_error"
+        ).run()
+
+        self.assertEqual(app.exception, [])
+        self.assertTrue(any("归档配置" in item.value for item in app.warning))
+        specs = [json.loads(item.proto.spec) for item in app.get("plotly_chart")]
+        comparison = next(
+            item
+            for item in specs
+            if item["layout"]["title"]["text"] == "批次工况对比 · 控制温度偏差"
+        )
+        self.assertEqual(comparison["data"][0]["y"], [1.0, 0.0, -1.0])
+        protection = next(
+            item
+            for item in specs
+            if item["layout"]["title"]["text"] == "保护跳机边界裕量"
+        )
+        high_pressure_margin = protection["data"][0]["z"][0]
+        self.assertLess(high_pressure_margin[-1], 0.0)
 
     def test_load_step_comparison_masks_kpis_when_trial_is_invalid(self) -> None:
         config = default_config()

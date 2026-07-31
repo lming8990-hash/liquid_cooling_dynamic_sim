@@ -75,10 +75,108 @@ class InventoryFlows:
     valve_h_j_kg: float
     hot_gas_kg_s: float
     hot_gas_h_j_kg: float
+    high_stage_compressor_kg_s: float | None = None
+    intermediate_to_low_kg_s: float = 0.0
+    intermediate_to_low_energy_w: float = 0.0
+    high_to_intermediate_kg_s: float = 0.0
+    high_to_intermediate_energy_w: float = 0.0
 
     @classmethod
     def zero(cls) -> "InventoryFlows":
         return cls(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+
+@dataclass(frozen=True)
+class IntermediateInventory:
+    mass_kg: float
+    energy_j: float
+    thermo: ThermoState
+
+
+@dataclass(frozen=True)
+class IntermediateDerivative:
+    pressure_pa_s: float
+    enthalpy_j_kg_s: float
+    mass_residual_kg_s: float
+    energy_residual_w: float
+
+
+class IntermediateInventoryModel:
+    """Finite, well-mixed interstage refrigerant control volume.
+
+    Pressure and specific enthalpy are integration coordinates.  A numerical
+    two-by-two mass matrix maps their derivatives to the conserved mass and
+    internal-energy rates of the fixed volume.
+    """
+
+    def __init__(self, config: SimulationConfig, properties: MovingBoundaryBackend) -> None:
+        self.volume_m3 = config.cycle.two_stage.intermediate_volume_m3
+        self.properties = properties
+
+    def inventory(self, pressure_pa: float, enthalpy_j_kg: float) -> IntermediateInventory:
+        thermo = self.properties.state_ph(float(pressure_pa), float(enthalpy_j_kg))
+        mass = self.volume_m3 * max(thermo.density_kg_m3, 1.0e-12)
+        return IntermediateInventory(
+            mass_kg=mass,
+            energy_j=mass * thermo.internal_energy_j_kg,
+            thermo=thermo,
+        )
+
+    def _jacobian(self, pressure_pa: float, enthalpy_j_kg: float) -> np.ndarray:
+        base = np.asarray([pressure_pa, enthalpy_j_kg], dtype=float)
+        steps = np.asarray(
+            [max(abs(pressure_pa) * 1.0e-5, 10.0), max(abs(enthalpy_j_kg) * 1.0e-6, 1.0)],
+            dtype=float,
+        )
+        jacobian = np.empty((2, 2), dtype=float)
+        for index, step in enumerate(steps):
+            upper = base.copy()
+            lower = base.copy()
+            upper[index] += step
+            lower[index] -= step
+            upper_inventory = self.inventory(float(upper[0]), float(upper[1]))
+            lower_inventory = self.inventory(float(lower[0]), float(lower[1]))
+            jacobian[:, index] = (
+                np.asarray(
+                    [upper_inventory.mass_kg, upper_inventory.energy_j],
+                    dtype=float,
+                )
+                - np.asarray(
+                    [lower_inventory.mass_kg, lower_inventory.energy_j],
+                    dtype=float,
+                )
+            ) / (2.0 * step)
+        if not np.all(np.isfinite(jacobian)):
+            raise ValueError("intermediate inventory Jacobian is not finite")
+        return jacobian
+
+    def derivative(
+        self,
+        pressure_pa: float,
+        enthalpy_j_kg: float,
+        mass_rate_kg_s: float,
+        energy_rate_w: float,
+    ) -> IntermediateDerivative:
+        matrix = self._jacobian(pressure_pa, enthalpy_j_kg)
+        rhs = np.asarray([mass_rate_kg_s, energy_rate_w], dtype=float)
+        row_scale = np.maximum(np.max(np.abs(matrix), axis=1), np.abs(rhs))
+        row_scale = np.maximum(row_scale, np.asarray([1.0e-12, 1.0e-6]))
+        scaled_matrix = matrix / row_scale[:, None]
+        scaled_rhs = rhs / row_scale
+        column_scale = np.maximum(np.max(np.abs(scaled_matrix), axis=0), 1.0e-12)
+        solution = np.linalg.solve(
+            scaled_matrix / column_scale[None, :],
+            scaled_rhs,
+        ) / column_scale
+        if not np.all(np.isfinite(solution)):
+            raise ValueError("intermediate inventory derivative is not finite")
+        residual = matrix @ solution - rhs
+        return IntermediateDerivative(
+            pressure_pa_s=float(solution[0]),
+            enthalpy_j_kg_s=float(solution[1]),
+            mass_residual_kg_s=float(residual[0]),
+            energy_residual_w=float(residual[1]),
+        )
 
 
 @dataclass(frozen=True)
@@ -358,18 +456,35 @@ class MovingBoundaryModel:
         evaporator_heat_w: float,
         condenser_heat_w: float,
     ) -> np.ndarray:
-        low_mass = flows.valve_kg_s + flows.hot_gas_kg_s - flows.compressor_kg_s
+        low_mass = (
+            flows.valve_kg_s
+            + flows.hot_gas_kg_s
+            + flows.intermediate_to_low_kg_s
+            - flows.compressor_kg_s
+        )
         low_energy = (
             flows.valve_kg_s * flows.valve_h_j_kg
             + flows.hot_gas_kg_s * flows.hot_gas_h_j_kg
+            + flows.intermediate_to_low_energy_w
             - flows.compressor_kg_s * flows.compressor_in_h_j_kg
             + evaporator_heat_w
         )
-        high_mass = -low_mass
+        high_stage_flow = (
+            flows.compressor_kg_s
+            if flows.high_stage_compressor_kg_s is None
+            else flows.high_stage_compressor_kg_s
+        )
+        high_mass = (
+            high_stage_flow
+            - flows.valve_kg_s
+            - flows.hot_gas_kg_s
+            - flows.high_to_intermediate_kg_s
+        )
         high_energy = (
-            flows.compressor_kg_s * flows.compressor_out_h_j_kg
+            high_stage_flow * flows.compressor_out_h_j_kg
             - flows.valve_kg_s * flows.valve_h_j_kg
             - flows.hot_gas_kg_s * flows.hot_gas_h_j_kg
+            - flows.high_to_intermediate_energy_w
             - condenser_heat_w
         )
         return np.asarray([low_mass, low_energy, high_mass, high_energy], dtype=float)

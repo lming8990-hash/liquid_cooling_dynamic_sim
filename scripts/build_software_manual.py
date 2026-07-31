@@ -16,7 +16,25 @@ from docx.shared import Inches, Pt, RGBColor
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = PROJECT_ROOT / "docs"
 BUILD_DIR = PROJECT_ROOT / "build" / "software_manual"
-OUTPUT_PATH = OUTPUT_DIR / "液冷系统动态仿真网页工具_软件详细说明书_Rev1.0.docx"
+OUTPUT_PATH = OUTPUT_DIR / "霜衡液冷系统瞬态仿真与控制分析软件_使用说明书与验证案例_Rev2.0.docx"
+OVERVIEW_SCREENSHOT = (
+    PROJECT_ROOT
+    / "artifacts"
+    / "browser_audit_20260724_round2"
+    / "04-final-overview.png"
+)
+SCENARIO_SCREENSHOT = (
+    PROJECT_ROOT
+    / "artifacts"
+    / "browser_qa_20260724"
+    / "04-scenario-wide-final.png"
+)
+LOW_FLOW_SCREENSHOT = (
+    PROJECT_ROOT
+    / "artifacts"
+    / "browser_qa_20260724"
+    / "05-low-flow-risk-gate.png"
+)
 
 FONT_LATIN = "Calibri"
 FONT_CJK = "Microsoft YaHei"
@@ -258,6 +276,38 @@ def assign_numbering(paragraph, num_id: int) -> None:
     num_pr.append(num_id_node)
 
 
+def restart_numbering_id(doc: Document, base_num_id: int) -> int:
+    """Create a new numbering instance so each numbered procedure starts at 1."""
+    numbering = doc.part.numbering_part.element
+    base = None
+    used_ids: list[int] = []
+    for num in numbering.findall(qn("w:num")):
+        value = num.get(qn("w:numId"))
+        if value is not None:
+            used_ids.append(int(value))
+        if value == str(base_num_id):
+            base = num
+    if base is None:
+        raise ValueError(f"base numbering id {base_num_id} not found")
+    abstract_ref = base.find(qn("w:abstractNumId"))
+    if abstract_ref is None:
+        raise ValueError(f"base numbering id {base_num_id} has no abstract reference")
+    new_id = max(used_ids, default=0) + 1
+    num = OxmlElement("w:num")
+    num.set(qn("w:numId"), str(new_id))
+    new_abstract_ref = OxmlElement("w:abstractNumId")
+    new_abstract_ref.set(qn("w:val"), abstract_ref.get(qn("w:val")))
+    num.append(new_abstract_ref)
+    level_override = OxmlElement("w:lvlOverride")
+    level_override.set(qn("w:ilvl"), "0")
+    start_override = OxmlElement("w:startOverride")
+    start_override.set(qn("w:val"), "1")
+    level_override.append(start_override)
+    num.append(level_override)
+    numbering.append(num)
+    return new_id
+
+
 def add_body(doc: Document, text: str, *, bold_lead: str | None = None) -> None:
     p = doc.add_paragraph(style="Normal")
     if bold_lead and text.startswith(bold_lead):
@@ -279,9 +329,10 @@ def add_bullets(doc: Document, items: list[str], bullet_num_id: int) -> None:
 
 
 def add_numbered(doc: Document, items: list[str], decimal_num_id: int) -> None:
+    list_num_id = restart_numbering_id(doc, decimal_num_id)
     for item in items:
         p = doc.add_paragraph(style="ManualList")
-        assign_numbering(p, decimal_num_id)
+        assign_numbering(p, list_num_id)
         run = p.add_run(item)
         set_run_font(run, color=INK)
 
@@ -342,6 +393,7 @@ def add_table(
         run = p.add_run(header)
         set_run_font(run, size=font_size, color=NAVY, bold=True)
     set_repeat_table_header(table.rows[0])
+    prevent_row_split(table.rows[0])
     for row_values in rows:
         row = table.add_row()
         for index, value in enumerate(row_values):
@@ -404,7 +456,7 @@ def configure_styles(doc: Document) -> None:
 
     normal = doc.styles["Normal"]
     normal.font.name = FONT_LATIN
-    normal.font.size = Pt(10.5)
+    normal.font.size = Pt(11)
     normal._element.rPr.rFonts.set(qn("w:eastAsia"), FONT_CJK)
     normal.font.color.rgb = RGBColor.from_string(INK)
     normal.paragraph_format.space_before = Pt(0)
@@ -455,7 +507,7 @@ def configure_header_footer(doc: Document) -> None:
     p = header.paragraphs[0]
     p.alignment = WD_ALIGN_PARAGRAPH.LEFT
     p.paragraph_format.space_after = Pt(0)
-    run = p.add_run("液冷系统动态仿真网页工具  |  软件详细说明书")
+    run = p.add_run("霜衡液冷系统瞬态仿真与控制分析软件  |  使用说明书与验证案例")
     set_run_font(run, size=8.5, color=MUTED, bold=True)
 
     footer = section.footer
@@ -611,32 +663,32 @@ def add_cover(doc: Document) -> None:
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p.paragraph_format.space_before = Pt(20)
     p.paragraph_format.space_after = Pt(48)
-    run = p.add_run("TECHNICAL REFERENCE · REV 1.0")
+    run = p.add_run("OPERATOR GUIDE · REV 2.0")
     set_run_font(run, size=10, bold=True, color=GOLD)
 
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p.paragraph_format.space_after = Pt(12)
-    run = p.add_run("液冷系统动态仿真网页工具")
+    run = p.add_run("霜衡液冷系统瞬态仿真与控制分析软件")
     set_run_font(run, size=29, bold=True, color=NAVY)
 
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p.paragraph_format.space_after = Pt(32)
-    run = p.add_run("软件详细说明书")
+    run = p.add_run("使用说明书 · 案例讲解 · 验证场景")
     set_run_font(run, size=22, bold=True, color=BLUE)
 
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p.paragraph_format.space_after = Pt(54)
-    run = p.add_run("从模型原理、混合求解与控制保护，到六场景操作、结果判读和工程边界")
+    run = p.add_run("从安装、配置和六场景操作，到案例读图、验证判据与工程边界")
     set_run_font(run, size=12.5, color=DARK_BLUE)
 
     for label, value in (
         ("软件版本", "0.1.0"),
-        ("说明书版本", "Rev 1.0"),
+        ("说明书版本", "Rev 2.0"),
         ("适用平台", "Windows · Python 3.12 · Streamlit"),
-        ("发布日期", "2026-07-20"),
+        ("发布日期", "2026-07-25"),
     ):
         p = doc.add_paragraph()
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -666,18 +718,18 @@ def build_document() -> None:
     configure_styles(doc)
     configure_header_footer(doc)
     bullet_num_id, decimal_num_id = ensure_numbering(doc)
-    doc.core_properties.title = "液冷系统动态仿真网页工具 软件详细说明书"
-    doc.core_properties.subject = "液冷系统动态仿真、控制与结果判读"
+    doc.core_properties.title = "霜衡液冷系统瞬态仿真与控制分析软件 使用说明书与验证案例"
+    doc.core_properties.subject = "液冷系统动态仿真操作、案例讲解与使用验证"
     doc.core_properties.author = "液冷系统动态仿真项目"
     doc.core_properties.keywords = "液冷, 冷水机, 动态仿真, Streamlit, R744, PID, EEV"
 
     add_cover(doc)
 
-    doc.add_heading("软件定位与结论先行", level=1)
+    doc.add_heading("手册用途与结论先行", level=1)
     add_callout(
         doc,
         "一句话定位",
-        "这是一个控制导向的全瞬态研究工具：它用同一时间轴耦合冷却液回路、压缩制冷循环、执行器惯性、PID、最小开停锁定和保护逻辑，用来研究系统随时间如何变化，而不是替代 Excel 静态选型或厂家性能软件。",
+        "本手册用于指导安装、配置、运行、读图、导出和验证。软件本身是控制导向的全瞬态研究工具：它用同一时间轴耦合冷却液回路、压缩制冷循环、执行器惯性、PID、最小开停锁定和保护逻辑，用来研究系统随时间如何变化，而不是替代 Excel 静态选型或厂家性能软件。",
         level="info",
     )
     add_body(
@@ -708,10 +760,11 @@ def build_document() -> None:
     add_numbered(
         doc,
         [
-            "首次使用：先看“快速启动”“网页操作流程”和“六类场景”。",
-            "模型审查：阅读“物理与软件架构”“连续状态和主要方程”“控制与保护”。",
-            "结果解读：阅读“五维结果判定”“图表与云图”“指标定义”。",
-            "接入真实机组：阅读“实测标定路线”和“安全边界与未实现项”。",
+            "首次使用：先看“十分钟快速上手”“网页导航与配置流程”和“六类场景”。",
+            "第一次解读：按“批次身份→五维结果矩阵→事件→曲线→点位→诊断”的顺序阅读。",
+            "复现实例：直接执行“案例一至案例四”，不要先改高级冷媒参数。",
+            "软件验证：按“使用验证场景”逐项记录输入、结果和证据文件。",
+            "模型审查或实机接入：再阅读物理架构、求解方法、标定路线和安全边界。",
         ],
         decimal_num_id,
     )
@@ -963,19 +1016,42 @@ def build_document() -> None:
             ["R32 / MEG40 V1", "物性兼容候选", "A2L；未含厂家包络、泄漏和法规充注量。"],
             ["R290 / MEG40 V1", "物性兼容候选", "A3；仅仿真分析，不提供真实安全充注量。"],
             ["R454C / MEG40 V1", "固定组分物性候选", "R32/R1234yf=21.5/78.5；有温度滑移，不模拟组分分馏。"],
-            ["R744 / MEG40 V1", "亚临界物性候选", "仅 20 ℃热沉亚临界教学工况；不支持跨临界气体冷却器。"],
+            ["R744 / MEG40 V1", "亚临界物性候选", "独立 10 ℃冷凝器热沉的亚临界教学工况；不代表跨临界机组。"],
         ],
         [2300, 2200, 4860],
     )
     add_callout(
         doc,
         "R744 特别说明",
-        "CoolProp 能计算超临界 CO₂ 物性，不等于本软件整机模型支持跨临界循环。当前高压侧依赖泡点、两相区和过冷度，因此会在临界点前结构化阻断；不包含最优高压控制、气体冷却器、承压/泄压和泄漏缺氧分析。",
+        "R744/MEG40 完整预设是独立 10 ℃冷凝器热沉下的亚临界候选。另有 transcritical_co2 系统级等效模式，可比较液体侧、控制保护及系统 Q/P 趋势，但其中高侧压力、点位和保护事件属于 reference_* 参考包络；它不求解真实最优高压、气体冷却器、接收器库存、喷射器、承压/泄压或泄漏缺氧过程。",
         level="caution",
     )
     add_body(
         doc,
         "R77 不是有效的 CoolProp/ASHRAE 冷媒编号，软件会明确拒绝，不会静默映射。如果用户意指二氧化碳，必须选择 R744/CO2。",
+    )
+
+    doc.add_heading("七类制冷循环架构的使用等级", level=2)
+    add_table(
+        doc,
+        ["循环模式", "当前可运行证据", "允许解释", "不得解释"],
+        [
+            ["单级压缩", "完整集总瞬态", "液体侧、控制保护、集总冷媒压力/点位和趋势", "厂家容量、真实几何分区和实机标定"],
+            ["双级压缩", "有限中间库存的集总双级动态", "三压力层级、两级功率/流量和停机均压趋势", "真实中冷器几何、逐级地图和独立级保护"],
+            ["双回路并联", "系统级能量守恒等效", "整机水温、流量、控制、保护及 Q/P 趋势", "A/B 两套真实压力、点位和库存"],
+            ["经济器喷气增焓", "系统级能量守恒等效", "系统能力/功率敏感性", "真实喷气质量流、闪蒸罐和第二阀状态"],
+            ["复叠式双回路", "系统级能量守恒等效", "液体侧与整机 Q/P 趋势", "LT/HT 两套真实点位、四压力和界面库存"],
+            ["自复叠", "系统级能量守恒等效", "总组成、控制和整机趋势", "局部 x/y 组成、分馏和逐组分库存"],
+            ["R744 跨临界", "系统级能量守恒等效", "高侧设定影响下的系统趋势", "真实最优高压、气冷器点位和喷射器性能"],
+        ],
+        [1650, 2200, 2800, 2710],
+        font_size=7.9,
+    )
+    add_callout(
+        doc,
+        "高级循环的结果命名规则",
+        "系统级等效模式中的参考压力、参考点位、参考过热/过冷和参考保护事件必须保留 reference_* 或“参考/等效/名义”字样。真实高低压未求解时，压力保护状态为“不可判定”；参考跳机不能写成真实机组跳机。",
+        level="caution",
     )
 
     doc.add_heading("六类动态场景", level=1)
@@ -1023,6 +1099,36 @@ def build_document() -> None:
     )
 
     doc.add_heading("网页操作说明", level=1)
+    if OVERVIEW_SCREENSHOT.exists():
+        add_picture_with_alt(
+            doc,
+            OVERVIEW_SCREENSHOT,
+            "图 3  网页概览、系统结构与顶部运行入口",
+            "网页左侧为导航，中间显示系统结构和关键状态，顶部包含批次、导出和运行入口。",
+        )
+
+    doc.add_heading("十分钟快速上手", level=2)
+    add_numbered(
+        doc,
+        [
+            "启动网页并打开 http://localhost:8501/；确认左下角运行状态为“未运行”而不是连接错误。",
+            "进入“系统配置→基础参数”，选择“R134a / MEG40 默认合成基准”，点击“加载完整预设”。",
+            "保持单级压缩、水箱参与循环、4 kW、20 L、10 L/min、20 ℃设定和标准精度。",
+            "点击“应用并校验参数”；确认出现“校验通过”，并查看应用前后差异。无变化也应得到明确判定。",
+            "进入“场景选择”，先选择“启动降温”，把仿真时长设为 900 s，以便拥有进入控制带后连续 300 s 的观察窗口。",
+            "运行后先看概览和五维结果矩阵；只有轨迹完整时，才继续查看场景目标、保护、数值质量和物理一致性。",
+            "依次打开“时序曲线”“云图总览”“点位数据”“事件日志”和“诊断信息”，确认所有视图属于同一运行 ID。",
+            "进入“报告与导出”，下载解读报告和 ZIP；保留配置、manifest、时序、KPI、事件和诊断作为复现证据。",
+        ],
+        decimal_num_id,
+    )
+    add_callout(
+        doc,
+        "最重要的使用习惯",
+        "参数应用、显示单位切换和仿真运行是三件不同的事。参数改动后必须重新运行；显示单位只改变页面和报告的表达，不改变内部 SI 数据；旧批次绝不能用当前尚未运行的新配置解释。",
+        level="info",
+    )
+
     doc.add_heading("快速启动", level=2)
     add_body(doc, "在 PowerShell 中必须先进入项目目录，再运行脚本：")
     add_code_block(
@@ -1034,7 +1140,27 @@ def build_document() -> None:
     )
     add_body(
         doc,
-        "首次 setup 会创建 .venv 并安装依赖；以后通常只需运行 run_app.ps1。浏览器访问 http://localhost:8501/。如需更换端口，可执行 .\\run_app.ps1 -Port 8502。PowerShell 窗口关闭后 Streamlit 服务会停止。",
+        "首次 setup 会创建 .venv、安装依赖并执行项目测试，因此可能需要数分钟；以后通常只需运行 run_app.ps1。浏览器访问 http://localhost:8501/。如需更换端口，可执行 .\\run_app.ps1 -Port 8502。PowerShell 窗口关闭后 Streamlit 服务会停止。",
+    )
+
+    doc.add_heading("网页导航与职责", level=2)
+    add_table(
+        doc,
+        ["入口", "主要任务", "使用完成标志"],
+        [
+            ["概览", "确认场景、时长、预设、循环结构、运行状态和保护摘要", "批次身份与结构符合预期"],
+            ["基础参数", "整机预设、冷媒/冷却液、液路、循环架构和高级部件参数", "应用并校验成功，有变更差异"],
+            ["控制参数", "PID、最小开停、低流量/防冻阈值和求解配置", "控制周期、保护和精度符合试验计划"],
+            ["场景选择", "选择六类场景、显示单位并启动单/批量运行", "所有预期工况完成或明确部分失败"],
+            ["时序曲线", "查看温度、压力、流量、执行器、质量流和能量响应", "关键变化与事件时间一致"],
+            ["云图总览", "快速发现多变量突变、饱和和滞后", "再由曲线/悬停数值确认"],
+            ["点位数据", "查看 P1–P4、部件进出口、比焓/密度、SH/SC、干度", "只解释当前模型可发布的点位"],
+            ["分析工作台", "工况对齐、P-h、能量流和保护裕量", "字段缺失时保持不可判定"],
+            ["事件/诊断", "解释启停、锁定、保护、限幅、数值停止和守恒质量", "不存在未解释的关键事件"],
+            ["报告与导出", "生成技术解读并打包可复现证据", "manifest 显示 batch_complete=true"],
+        ],
+        [1800, 5000, 2560],
+        font_size=7.6,
     )
 
     doc.add_heading("基础参数页", level=2)
@@ -1057,6 +1183,13 @@ def build_document() -> None:
     )
 
     doc.add_heading("六场景动态仿真页", level=2)
+    if SCENARIO_SCREENSHOT.exists():
+        add_picture_with_alt(
+            doc,
+            SCENARIO_SCREENSHOT,
+            "图 4  场景选择、工程显示单位与运行按钮",
+            "六场景页面包含场景选择、显示单位、场景说明和运行按钮；左侧导航可切换结果视图。",
+        )
     add_numbered(
         doc,
         [
@@ -1081,7 +1214,7 @@ def build_document() -> None:
     )
 
     doc.add_heading("图表、云图与制冷循环点位", level=1)
-    doc.add_heading("四类数据云图", level=2)
+    doc.add_heading("云图总览", level=2)
     add_table(
         doc,
         ["云图", "纵向内容", "正确用途"],
@@ -1098,6 +1231,10 @@ def build_document() -> None:
         "云图不是 CFD",
         "横轴是时间，纵轴是集总状态名称，颜色来自离散保存点。纵向不是几何坐标，不能表示温度场、流场、结冰位置或真实换热器长度；跨工况比较必须读取色标数值，不能只比颜色。",
         level="caution",
+    )
+    add_body(
+        doc,
+        "单级压缩使用上述四组标准云图；双级、并联、EVI、复叠、自复叠和R744跨临界等系统级等效模式还会显示架构专属的能量分配、级间/回路名义量或参考包络。凡字段带reference_*、nominal或equivalent，均只能解释为参考、名义或等效量，不能改称真实测点。",
     )
 
     doc.add_heading("详细时序曲线", level=2)
@@ -1194,32 +1331,366 @@ def build_document() -> None:
         "事件时间线用于解释曲线中的离散变化。常见类别包括压缩机请求/启动/停止/锁定、负载或阻力阶跃、低流量警告/跳机、防冻、高低压、传感器故障、EEV低过热否决/恢复、经验区段标签变化和冷媒模型限幅。阈值进入不等于已经跳机：必须结合延时、事件代码和实际运行状态。",
     )
 
-    doc.add_heading("示例：当前 R744 启动批次如何解读", level=1)
+    doc.add_heading("案例讲解：从运行到工程表述", level=1)
     add_callout(
         doc,
-        "示例身份",
-        "场景 startup_cooldown；预设 R744/MEG40 亚临界候选 V1；配置短哈希 351ae2ba72；运行ID b55c35ff1ee7；180 s。该示例只展示读法，不是R744产品基准。",
+        "案例使用方法",
+        "下列案例给出推荐输入、读图顺序、判定分支和报告措辞。数值结果以你实际运行产生的配置哈希、运行 ID、时序 CSV 和事件为准；手册中的默认值是当前 R134a 合成基准，不是产品额定数据。",
         level="info",
+    )
+
+    doc.add_heading("案例一：R134a 启动降温", level=2)
+    add_table(
+        doc,
+        ["项目", "推荐设置", "原因"],
+        [
+            ["预设/循环", "R134a / MEG40；单级压缩；水箱参与", "从证据等级最高、配置最完整的基准开始"],
+            ["液路", "20 L；10 L/min；初温30 ℃；设定20 ℃", "观察水箱、负载实体和蒸发器壁面的热惯性"],
+            ["负载", "启动场景默认50%，约2 kW", "与场景生成器保持一致"],
+            ["控制", "主PID 1.0/0.015/0.5；EEV独立5 K过热度内环", "使用完整预设的配套控制"],
+            ["运行时长", "先180 s烟测，再900 s目标验证", "300 s稳定保持必须在首次进带之后仍有足够窗口"],
+            ["保存间隔", "2 s或更短", "兼顾事件可读性与停留判定"],
+        ],
+        [1600, 3400, 4360],
+        font_size=8.3,
+    )
+    add_numbered(
+        doc,
+        [
+            "先看五维结果矩阵：轨迹完整不等于启动目标达成。",
+            "在事件日志确认流量建立、压缩机正常启动、EEV启动预置及是否出现锁定、保护、限幅或数值质量停止。",
+            "按负载实体温度→水箱温度→蒸发器最低壁温→设定值读取温度时序；首次进带只是阶段性事件。",
+            "联合查看压缩机转速、EEV开度、实际过热度、冷媒质量流量和阀后两相干度。EEV满开本身不能证明阀偏小。",
+            "最后检查压力、冷凝器排热方向、冻结裕量和投影前数值质量。",
+        ],
+        decimal_num_id,
     )
     add_table(
         doc,
-        ["证据", "结果", "正确结论"],
+        ["结果模式", "正确解释", "下一步"],
         [
-            ["轨迹", "BDF完成0–180 s，91个保存样本", "数值轨迹完整"],
-            ["温控", "水箱30.00→24.06 ℃，设定20.00 ℃，IAE 1239.58 K·s", "在180 s内未进带，场景目标未完成"],
-            ["执行器", "EEV约40 s后100%；压缩机约90 s后100%；旁通0", "控制需求已给足，进入能力/参数饱和区"],
-            ["冷媒流量", "压缩机和EEV最终均约0.029 kg/s", "两侧质量流量接近，不等于蒸发器供液状态已标定"],
-            ["过热/过冷", "全过程最低SH 8.16 K；120–180 s最低SH 36.63 K；最低SC 0.10 K", "EEV全开仍高过热，且液体过冷余量很小；需联合检查阀系数、充注、UA和压力锚点"],
-            ["压力", "低压最低4.559 MPa(a)，高压最高6.900 MPa(a)，配置高压跳机7.200 MPa(a)", "未跳机，但高压保护余量仅0.300 MPa"],
-            ["冻结/流量", "最低冻结裕量45.32 K，最低流量比100%", "本次不是低流量或冻结问题"],
-            ["数值", "质量漂移约0%，能量残差0.011%，投影前误差约0", "短时数值质量通过"],
+            ["进入±0.2 ℃并保持300 s", "当前模型内启动目标达成", "固定配置和运行ID后导出证据"],
+            ["完整到终点但未进带", "目标未完成，不是求解失败", "延长窗口或检查净制冷、UA和执行器"],
+            ["进带但观察不足300 s", "只有首次进带证据", "至少延长至进带时刻+300 s"],
+            ["设定值上方形成平台", "蒸发能力接近负载+环境漏热", "联查压缩机能力、EEV供液、UA和流量"],
+            ["仅部分轨迹", "只可解释停止前方向和事件", "先处理物性/数值质量，完整KPI屏蔽"],
         ],
-        [1800, 3400, 4160],
-        font_size=8.5,
+        [2100, 3860, 3400],
+        font_size=8.2,
     )
+    add_callout(
+        doc,
+        "启动案例报告模板",
+        "“本次轨迹[完整/部分]至 [t_end] s，水箱温度于 [t_enter] s 首次进入 [设定值±温带]；[已/未]获得连续300 s保持证据。启动过程中记录 [关键事件]，最低冻结裕量为 [数值] K。该结论仅说明当前合成集总模型下的启动趋势与控制逻辑，不代表真实机组降温时间或容量保证。”",
+        level="positive",
+    )
+
+    doc.add_heading("案例二：50%→100%负载突变", level=2)
     add_body(
         doc,
-        "该批次证明的是：R744亚临界候选配置能完整求解，水温方向正确，控制器确实把压缩机和EEV推到上限。它没有证明真实机组能在20 ℃/4 kW下达标，也没有单独证明EEV物理口径偏小。下一步应延长到600–900 s，并分别扫描EEV系数、充注量、蒸发器UA和压缩机能力，观察是否进入20±0.2 ℃并保持300 s。",
+        "默认时长达到180 s时，负载于90 s从约2 kW升至4 kW。软件在正式计时前先求闭环运行稳态；评价恢复、IAE或EEV之前，必须先证明这次阶跃试验有效。",
+    )
+    add_table(
+        doc,
+        ["资格/响应门槛", "判据", "不满足时的口径"],
+        [
+            ["阶跃前基线", "连续30 s；至少95%在±0.2 K；斜率≤0.001 K/s；跨度≤0.10 K", "试验无效，不评价性能"],
+            ["压缩机状态", "阶跃时在线、已请求、未锁定；冷媒流量>1e-4 kg/s", "激励被停机/锁定污染"],
+            ["PID响应", "阶跃后增量至少0.05", "主控制需求不可辨识"],
+            ["制冷能力响应", "增加≥100 W且≥基线5%", "能力未形成可辨识增量"],
+            ["压缩机冷媒流量", "增加≥5e-4 kg/s且≥基线5%", "冷媒侧响应幅度不足"],
+            ["末端新稳态", "温度、储热、能力/负载比、执行器、压力、库存与循环物理联合通过", "只能称瞬态/缓冲，不称持续容量"],
+        ],
+        [2400, 3900, 3060],
+        font_size=8.0,
+    )
+    add_numbered(
+        doc,
+        [
+            "以90 s负载阶跃事件对齐全部曲线，排除初始化松弛。",
+            "确认PID需求、蒸发器能力和压缩机冷媒流量均按升负载方向增加。",
+            "按升负载方向寻找水温峰值；只有确实越带、过峰并连续回带时才定义传统恢复时间。全程未越带时恢复时间应为“不适用”，不是0 s。",
+            "查看末端60 s的储热功率。如果水温仍在带内但负载实体、水箱或冷媒持续吸热，只能称“短时缓冲抑制”。",
+            "只有试验有效、动态响应和负载后新稳态都通过，才允许评价EEV行程是否形成容量限制证据。",
+        ],
+        decimal_num_id,
+    )
+    add_callout(
+        doc,
+        "负载阶跃报告模板",
+        "“负载于 [t_step] s 从 [Q1] kW阶跃至 [Q2] kW。阶跃前基线[有效/无效]；阶跃后PID、蒸发能力和压缩机冷媒流量[均/未全部]按预期增加。水温峰值为 [数值]，恢复时间为 [数值/不适用/不可判定]。末端窗口[已建立新稳态/仍有储热或执行器漂移]，因此本结果[可/不可]用于模型内持续负载比较，但不等同于真实4 kW容量验收。”",
+        level="positive",
+    )
+
+    doc.add_heading("案例三：水箱容积与PID联合取舍", level=2)
+    add_body(
+        doc,
+        "先运行0.5×、1×、2×、4×有效液体容积扫描，再在相同1×容积下运行保守、基准、激进PID。这样可以把“热容缓冲”与“控制器速度”分开，不会把大水箱造成的小温升误认为PID更好。",
+    )
+    add_table(
+        doc,
+        ["比较", "优先观察", "正确结论"],
+        [
+            ["容积0.5×→4×", "阶跃初期dT/dt、峰值、峰值时间、恢复和储热", "大容积通常降低短时温变率，但可能延迟启动/恢复"],
+            ["保守→激进PID", "峰值、IAE、振荡、转速/EEV行程、饱和和保护", "快恢复与执行器活动/稳健性是权衡"],
+            ["水箱旁通", "直通回路等效容积而非水箱几何", "不得把等效容积结果写成真实水箱混合性能"],
+        ],
+        [2200, 3900, 3260],
+        font_size=8.2,
+    )
+    add_callout(
+        doc,
+        "第一性原理解释",
+        "液体显热满足 Q≈ρ·V·cp·dT/dt。容积增大时，短时温度变化率通常下降；但负载实体、换热器壁面储热和控制响应同时存在，所以不要求严格按1/V缩放。PID优劣也不能由单一峰值决定。",
+        level="info",
+    )
+
+    doc.add_heading("案例四：低流量冻结风险与保护对比", level=2)
+    if LOW_FLOW_SCREENSHOT.exists():
+        add_picture_with_alt(
+            doc,
+            LOW_FLOW_SCREENSHOT,
+            "图 5  低流量冻结场景的风险提示与二次确认",
+            "低流量冻结场景包含保护启用和保护禁用分析；禁用保护必须显式确认且仅用于模型风险研究。",
+        )
+    add_table(
+        doc,
+        ["项目", "当前默认语义", "解读重点"],
+        [
+            ["阻力阶跃", "总时长1/3处，使流量约降至40%", "确认实际流量确实进入预警/跳机区"],
+            ["低流量预警/跳机", "70%；55%连续5 s", "事件顺序应先预警，再延时跳机"],
+            ["冻结预警/跳机", "裕量3 K；裕量1 K连续10 s", "与低流量保护比较先后"],
+            ["零冻结裕量", "连续根事件，最终否决", "仅表示集总壁温越过配置冻结边界"],
+            ["R134a/R410A低温覆盖", "独立0.8 kg、−22 ℃分析预设", "不是20 ℃机组同充注量外推"],
+            ["保护禁用", "仅仿真分析，逐次确认", "绝不授权真实设备旁路保护"],
+        ],
+        [2200, 3500, 3660],
+        font_size=8.1,
+    )
+    add_numbered(
+        doc,
+        [
+            "先核对工况标签、有效充注量、低温预设和 analysis_scope。",
+            "以 flow_resistance_step 对齐两条轨迹，确认保护启用工况出现 low_flow_warning→low_flow_trip→safety_trip/protection_latched。",
+            "确认安全停机前冻结裕量仍大于0 K；这验证的是软件状态机顺序，不是实机动作时间。",
+            "保护禁用工况若裕量仍为正，只能写“风险上升”；裕量≤0 K也只能写“模型内越过零裕量边界”，不能推断结冰位置、冰量或损伤。",
+            "若保护后出现 numerical_quality_gate_stop，只保留停止前事件和端点；停机均压、最低全程裕量和完整KPI不可判定。",
+        ],
+        decimal_num_id,
+    )
+    add_callout(
+        doc,
+        "低流量案例报告模板",
+        "“阻力阶跃后流量由 [基线比] 降至 [最低比]；低流量保护于 [时刻] s动作，动作前最低冻结裕量为 [数值] K。[保护禁用]工况的最低裕量为 [数值] K，因此只支持[风险上升/模型内越过零裕量]的结论。若轨迹因数值质量门禁停止，完整冻结KPI不发布。禁止据此绕过真实机组保护。”",
+        level="risk",
+    )
+
+    doc.add_heading("三个通用解读底线", level=2)
+    add_bullets(
+        doc,
+        [
+            "先证明试验有效，再讨论曲线说明什么；部分轨迹和无效试验不得参与性能排名。",
+            "先排除储热、保护、锁定和执行器限幅，再讨论持续制冷能力或部件容量。",
+            "仿真边界越限不等于实物已经结冰、损坏或不合格；真实结论必须由同步实测和标定支持。",
+        ],
+        bullet_num_id,
+    )
+
+    doc.add_heading("使用验证场景", level=1)
+    add_body(
+        doc,
+        "本章用于验收软件操作、控制逻辑、数值门禁和缩减模型内的趋势关系。它不是冷水机产品验收。每次验证都必须记录场景ID、预设、配置哈希、循环模式、支持等级、运行ID、请求/实际终点和导出文件。",
+    )
+    add_table(
+        doc,
+        ["证据等级", "可以证明", "不能证明"],
+        [
+            ["功能验证", "参数应用、场景运行、页面切换、事件和导出按设计工作", "真实机组性能"],
+            ["数值验证", "轨迹与内部守恒/投影质量满足当前门槛", "模型结构必然正确"],
+            ["趋势验证", "相同缩减模型下参数变化引起的响应方向", "厂家容量、COP、寿命和法规符合性"],
+            ["实机验证", "只有同步实测、参数辨识和独立验证后才可开展", "合成预设不能直接提供"],
+        ],
+        [1800, 4100, 3460],
+        font_size=8.3,
+    )
+    add_table(
+        doc,
+        ["数值质量项目", "建议门槛", "越限处理"],
+        [
+            ["终态冷媒质量漂移", "≤1e-4", "不发布完整数值结论"],
+            ["累计能量残差", "≤2e-3", "检查窗口、积分和投影前误差"],
+            ["配置充注量误差", "≤2e-4", "检查库存初始化与投影"],
+            ["最大投影前质量误差", "≤2e-4", "持续越限触发numerical_quality_gate_stop"],
+            ["最大投影前能量误差", "≤2e-3", "持续越限触发numerical_quality_gate_stop"],
+            ["投影修正范数", "≤1e-2", "持续越限只保留部分诊断轨迹"],
+        ],
+        [3000, 2200, 4160],
+        font_size=8.4,
+    )
+    add_callout(
+        doc,
+        "统一验证顺序",
+        "配置与批次身份→轨迹完整性→激励/基线资格→场景目标→保护事件→数值质量→持续物理一致性→工程外推边界。顺序不能颠倒；任何前置门槛不可判定时，后续性能结论都应降级。",
+        level="info",
+    )
+
+    doc.add_heading("V-01 启动降温", level=2)
+    add_table(
+        doc,
+        ["字段", "验证要求"],
+        [
+            ["目的", "验证暖态停机、近均压初值启动后的进带和连续300 s保持。"],
+            ["前置", "startup_cooldown；完整预设；保护启用；时长覆盖预计进带时间+300 s；输出≤2 s。"],
+            ["执行", "运行后依次检查五维矩阵、事件、温度、执行器、压力/点位和诊断。"],
+            ["观察", "首次进带、稳定起点、PID、压缩机/EEV、SH/SC、冷媒流量、冻结裕量。"],
+            ["通过", "完整到终点；进入±0.2 K；随后按保存样本连续保持300 s；无非预期保护/限幅/数值停止；单级持续物理门槛通过。"],
+            ["失败口径", "未进带=目标未达；观察不足=部分验证；部分轨迹=数值/物性诊断，不写机组性能不合格。"],
+        ],
+        [1650, 7710],
+        font_size=8.5,
+    )
+
+    doc.add_heading("V-02 负载突变", level=2)
+    add_table(
+        doc,
+        ["字段", "验证要求"],
+        [
+            ["目的", "验证50%→100%负载后的闭环方向、峰值/回带和负载后新稳态。"],
+            ["前置", "load_step；180 s以上；30 s稳定基线；阶跃时压缩机在线、已请求且未锁定；保护启用。"],
+            ["执行", "以90 s事件对齐；核对PID、蒸发能力和压缩机冷媒流量增量，再评价温度与末端60 s。"],
+            ["通过", "基线资格通过；PID增量≥0.05；能力增加≥100 W且≥5%；压缩机流量增加≥5e-4 kg/s且≥5%；越带后回带并形成联合新稳态。"],
+            ["失败口径", "基线/压缩机/保护/数值前提失败称“试验无效”；水温在带但仍储热称“短时缓冲”；无越带时恢复时间为不适用。"],
+        ],
+        [1650, 7710],
+        font_size=8.4,
+    )
+
+    doc.add_heading("V-03 有效液体容积扫描", level=2)
+    add_table(
+        doc,
+        ["字段", "验证要求"],
+        [
+            ["目的", "验证相同负载阶跃下热容增大对短时dT/dt、峰值和响应时间的影响。"],
+            ["前置", "tank_sweep四个工况配置相同；水箱参与时扫描水箱容积，旁通时只称直通回路等效容积。"],
+            ["执行", "按事件对齐0.5×/1×/2×/4×曲线，联看峰值、IAE、储热和执行器。"],
+            ["通过", "四条轨迹完整；随容积增大，阶跃初期温变率总体非增；同时披露恢复或启动变慢的代价。"],
+            ["失败口径", "趋势反向先查拓扑/哈希/事件；单个工况不完整时不得做四工况排名；不要求严格1/V缩放。"],
+        ],
+        [1650, 7710],
+        font_size=8.5,
+    )
+
+    doc.add_heading("V-04 压缩机最小开停时间", level=2)
+    add_table(
+        doc,
+        ["字段", "验证要求"],
+        [
+            ["目的", "验证正常启停请求受最小运行/停机时间约束，安全保护仍可立即否决。"],
+            ["前置", "compressor_lockout；0.5×/1×/2×；时长覆盖最大倍率的完整开和停区间；无竞争保护。"],
+            ["执行", "对照方波请求、实际运行、request_blocked、剩余锁定和启停事件。"],
+            ["通过", "观察到请求与实际状态不一致及正锁定时间；相邻正常停机/启动间隔分别不小于有效最小运行/停机时间。"],
+            ["失败口径", "只有一次阻挡而无完整相邻事件称“部分验证”；安全跳机越过最小运行时间是正确最终否决，不是锁定失败。"],
+        ],
+        [1650, 7710],
+        font_size=8.5,
+    )
+
+    doc.add_heading("V-05 PID 参数对比", level=2)
+    add_table(
+        doc,
+        ["字段", "验证要求"],
+        [
+            ["目的", "比较保守0.6/0.5/0.5、基准1/1/1和激进1.5/2.0/0.7的速度、波动和执行器代价。"],
+            ["前置", "pid_compare；同一稳态、负载阶跃、保护和部件配置；三条轨迹均完整。"],
+            ["执行", "比较峰值、IAE、恢复、振荡、转速/EEV行程、饱和、保护和末端储热。"],
+            ["通过", "三组初态和激励一致、无保护/限幅污染；推荐结论同时说明温控与执行器/稳健性取舍。"],
+            ["失败口径", "激进振荡常提示增益/积分过强；保守IAE大常提示带宽低；三组接近可能是锁定、能力上限或热容主导。"],
+        ],
+        [1650, 7710],
+        font_size=8.5,
+    )
+
+    doc.add_heading("V-06 低流量冻结风险", level=2)
+    add_table(
+        doc,
+        ["字段", "验证要求"],
+        [
+            ["目的", "验证约40%流量时低流量保护先于零冻结裕量边界，并比较禁保护风险。"],
+            ["前置", "low_flow_freeze；R134a/R410A独立低温分析预设；禁保护仅仿真分析并二次确认。"],
+            ["执行", "先保护启用，再禁用；按阻力阶跃对齐流量、壁温、冻结裕量和事件。"],
+            ["通过", "有效进入跳机区；首个相关跳机为低流量；安全停机前裕量>0 K；禁保护工况按裕量下降/越零如实表述。"],
+            ["失败口径", "无有效降流=激励无效；其他保护先动作=不能归因低流量；数值门禁停止=只保留部分事件，不补画完整冻结曲线。"],
+            ["安全", "绝不在实机上旁路流量、防冻或压力保护；集总壁温不能定位冰层、堵塞和损伤。"],
+        ],
+        [1650, 7710],
+        font_size=8.4,
+    )
+
+    doc.add_heading("V-07 R744与高级循环等效模式", level=2)
+    add_table(
+        doc,
+        ["字段", "验证要求"],
+        [
+            ["目的", "验证高级架构能运行系统级能量守恒等效瞬态，并严格隔离真实专属冷媒状态。"],
+            ["前置", "记录cycle_architecture、support_level和model_boundary；R744亚临界预设与transcritical_co2模式不得混称。"],
+            ["执行", "与单级液体侧基线对比系统Q/P趋势；检查可用/不可用矩阵、CSV字段和manifest。"],
+            ["通过", "高级模式明确显示等效；真实压力未求解时保护不可判定；reference_*事件不改写为真实跳机；复叠不可辨识量为NaN/false。"],
+            ["失败口径", "参考包络越阈只说明参考求解超限；真实点位为空是预期边界；把代理点位写成真实状态应判软件证据标注失败。"],
+            ["R744安全", "不支持R77静默映射、真实最优高压、气冷器点位、喷射器、承压/泄压和泄漏缺氧分析。"],
+        ],
+        [1650, 7710],
+        font_size=8.3,
+    )
+
+    doc.add_heading("V-08 单位、配置与导出一致性", level=2)
+    add_table(
+        doc,
+        ["字段", "验证要求"],
+        [
+            ["目的", "验证工程显示单位不会改变内部SI数据，配置应用和批次导出可复现。"],
+            ["执行", "同一批次依次切换℃/K/℉、bar/MPa/psi、L/min/m³/h、s/min；再导出ZIP并重载config.json。"],
+            ["通过", "单位换算数值相符、曲线形状和运行ID不变；原始CSV仍为SI；重载配置哈希一致；manifest的expected_runs=completed_runs且batch_complete=true。"],
+            ["失败口径", "换单位导致缓存键/原始CSV变化、部分批次仍可导出完整包、重载后哈希不一致，均为软件功能失败。"],
+        ],
+        [1650, 7710],
+        font_size=8.5,
+    )
+
+    doc.add_heading("V-09 失败与部分轨迹诚实性", level=2)
+    add_table(
+        doc,
+        ["字段", "验证要求"],
+        [
+            ["目的", "验证物性越界、初始化失败、BDF/Radau失败或数值质量越限时，软件不会生成伪完整结果。"],
+            ["执行", "使用测试环境或受控边界配置触发失败；检查最后保存端点、事件、诊断、KPI遮罩和导出按钮。"],
+            ["通过", "保留失败原因和部分轨迹；完整KPI、排名、报告结论和完整ZIP被屏蔽；numerical_quality_gate_stop不误写成solver_failure。"],
+            ["失败口径", "曲线被外推到请求终点、完整KPI仍显示、部分批次manifest标为完整，均为严重证据完整性失败。"],
+        ],
+        [1650, 7710],
+        font_size=8.5,
+    )
+
+    doc.add_heading("验证记录模板", level=2)
+    add_table(
+        doc,
+        ["记录项", "填写内容"],
+        [
+            ["场景与工况", "场景ID、工况标签、事件时刻"],
+            ["配置身份", "预设、配置哈希、循环模式、支持等级"],
+            ["数值完整性", "请求时长、实际终点、求解器、是否后备、是否完整"],
+            ["数值质量", "质量漂移、能量残差、投影前误差、投影修正范数"],
+            ["场景证据", "基线、激励、KPI、目标状态"],
+            ["保护证据", "预警、跳机、锁存、事件先后"],
+            ["结论", "通过、目标未达、试验无效、部分验证或不可判定"],
+            ["后续动作", "延长时间、修正配置、改变激励或补充实测"],
+        ],
+        [2500, 6860],
+    )
+    add_callout(
+        doc,
+        "结论用语规范",
+        "“目标达成”要求全部前置证据成立；“目标未达”表示试验有效但目标未出现；“试验无效”表示基线/激励/保护/数值前提不成立；“部分验证”表示观察窗不足；“不可判定”表示字段缺失或模型未求解；“仅定性趋势”用于模型限幅或系统级等效架构。",
+        level="positive",
     )
 
     doc.add_heading("配置、公共接口与导出", level=1)
@@ -1269,8 +1740,8 @@ def build_document() -> None:
     doc.add_heading("测试证据、性能和当前验收边界", level=1)
     add_callout(
         doc,
-        "最新软件回归",
-        "项目根目录 full_regression_junit.xml 于2026-07-20生成，共记录586个测试条目，0 failures / 0 errors / 0 skipped，总耗时186.595 s。该证据支持软件行为回归，不等同于机组实测、物理标定或安全认证。",
+        "当前代码快照的软件回归",
+        "2026-07-24 对当前代码快照执行完整回归：607 passed，另有236个子测试通过，0 failures / 0 errors，总耗时438.42 s；compileall、差异检查和网页健康检查同时通过。项目根目录 full_regression_junit.xml 是2026-07-20留下的历史证据，不应替代当前回归记录。上述结果只支持软件行为回归，不等同于机组实测、物理标定或安全认证。",
         level="positive",
     )
     add_table(
@@ -1278,12 +1749,14 @@ def build_document() -> None:
         ["项目", "当前状态", "边界"],
         [
             ["六场景/UI/导出", "已实现并有自动测试", "结果含义仍受模型和标定边界限制"],
+            ["批量完整性", "manifest记录expected_runs、completed_runs和batch_complete", "部分批次不能导出为完整KPI、报告或ZIP"],
             ["短时守恒", "多场景有实算和投影前诊断", "不能外推为1 h"],
             ["R410A 900 s启动", "首次进带及300 s保持起点均为544 s，完整通过中短时门禁", "只对应当时预设快照"],
             ["3600 s标准/高精度", "未在既定外部时限内完成", "1 h守恒和高精度120 s性能未通过/不可判定"],
             ["20 ℃/4 kW", "名义输入", "不是厂家容量标定点"],
             ["−10 ℃/2.2 kW", "未实现", "双锚点标定尚未建立"],
             ["真实拓扑移动边界", "未实现", "当前是固定维经验区段与活动面坐标"],
+            ["高级循环结构", "并联、EVI、复叠、自复叠和R744跨临界均可运行系统级等效模型", "不是各回路独立库存、真实点位网络或真实高侧优化模型"],
         ],
         [2300, 3200, 3860],
     )
@@ -1403,11 +1876,11 @@ def build_document() -> None:
             ["app.py", "Streamlit网页入口"],
             ["src/liquid_cooling_sim", "模型、控制、场景、图表、报告和导出代码"],
             ["presets/*.json", "可导入的完整参数快照"],
-            ["docs/*.md", "模型方程、参数、边界、预设和对抗审查说明"],
+            ["docs/*.md", "模型方程、参数、边界、预设、循环架构和对抗审查说明"],
             ["tests/", "自动回归测试"],
             ["run_app.ps1", "一键启动网页"],
             ["run_long_run_acceptance.ps1", "R410A长时验收脚本"],
-            ["full_regression_junit.xml", "最新全项目JUnit回归证据"],
+            ["full_regression_junit.xml", "2026-07-20历史JUnit证据；当前回归以实施状态记录为准"],
         ],
         [3600, 5760],
     )

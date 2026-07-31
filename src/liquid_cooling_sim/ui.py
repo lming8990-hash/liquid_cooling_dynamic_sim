@@ -7,7 +7,7 @@ from math import isclose
 from typing import Any
 
 from .components import GRAVITY_M_S2
-from .config import ScenarioId, SimulationConfig
+from .config import RefrigerationCycleMode, ScenarioId, SimulationConfig
 
 
 SCENARIO_NAMES: dict[ScenarioId, str] = {
@@ -61,6 +61,165 @@ def _engineering_config_fields(
 
     return (
         ("名义热负载输入", config.load.rated_power_w / 1000.0, "kW"),
+        ("制冷循环架构", config.cycle.mode.value, ""),
+        (
+            "双级中间压力倍率",
+            config.cycle.two_stage.intermediate_pressure_ratio,
+            "×几何平均压力",
+        ),
+        (
+            "双级中冷器有效度",
+            config.cycle.two_stage.intercooler_effectiveness,
+            "",
+        ),
+        (
+            "双级中冷器出口过热",
+            config.cycle.two_stage.intercooler_approach_k,
+            "℃",
+        ),
+        (
+            "双级高段排量比",
+            config.cycle.two_stage.high_stage_displacement_ratio,
+            "×低段排量",
+        ),
+        (
+            "双级一级等熵效率倍率",
+            config.cycle.two_stage.low_stage_efficiency_multiplier,
+            "×基准效率",
+        ),
+        (
+            "双级二级等熵效率倍率",
+            config.cycle.two_stage.high_stage_efficiency_multiplier,
+            "×基准效率",
+        ),
+        (
+            "复叠低温级冷媒",
+            config.cycle.cascade.low_stage_refrigerant_name,
+            "",
+        ),
+        (
+            "复叠高温级冷媒",
+            config.cycle.cascade.high_stage_refrigerant_name,
+            "",
+        ),
+        (
+            "复叠界面温度",
+            config.cycle.cascade.cascade_interface_temperature_k - 273.15,
+            "°C",
+        ),
+        (
+            "复叠换热端差",
+            config.cycle.cascade.cascade_approach_k,
+            "℃",
+        ),
+        (
+            "复叠低温级充注量",
+            config.cycle.cascade.low_stage_charge_kg,
+            "kg",
+        ),
+        (
+            "复叠高温级充注量",
+            config.cycle.cascade.high_stage_charge_kg,
+            "kg",
+        ),
+        (
+            "自复叠组分",
+            "/".join(config.cycle.auto_cascade.mixture.components),
+            "",
+        ),
+        (
+            "自复叠固定组成物性参考",
+            config.cycle.auto_cascade.fixed_composition_reference_name or "未选择",
+            "",
+        ),
+        (
+            "自复叠总组成",
+            "/".join(
+                f"{fraction:.6g}"
+                for fraction in config.cycle.auto_cascade.mixture.overall_mass_fractions
+            ),
+            "质量分数",
+        ),
+        (
+            "自复叠总充注量",
+            config.cycle.auto_cascade.total_charge_kg,
+            "kg",
+        ),
+        (
+            "自复叠分离器容积",
+            config.cycle.auto_cascade.phase_separator_volume_m3 * 1000.0,
+            "L",
+        ),
+        (
+            "自复叠分离效率",
+            config.cycle.auto_cascade.phase_separator_efficiency,
+            "",
+        ),
+        (
+            "自复叠内部换热器 UA",
+            config.cycle.auto_cascade.internal_hx_ua_w_k,
+            "W/K",
+        ),
+        (
+            "自复叠内部换热器壁面热容",
+            config.cycle.auto_cascade.internal_hx_wall_capacity_j_k / 1000.0,
+            "kJ/K",
+        ),
+        (
+            "并联独立回路数量",
+            config.cycle.parallel_dual_circuit.circuit_count,
+            "",
+        ),
+        (
+            "并联主从轮换周期",
+            config.cycle.parallel_dual_circuit.lead_lag_rotation_s,
+            "s",
+        ),
+        (
+            "并联单回路充注量",
+            config.cycle.parallel_dual_circuit.per_circuit_charge_kg,
+            "kg",
+        ),
+        (
+            "喷气增焓中间压力倍率",
+            config.cycle.economized_vapor_injection.intermediate_pressure_ratio,
+            "×几何平均压力",
+        ),
+        (
+            "喷气增焓名义喷气比例",
+            config.cycle.economized_vapor_injection.nominal_injection_fraction,
+            "",
+        ),
+        (
+            "喷气增焓闪蒸罐容积",
+            config.cycle.economized_vapor_injection.flash_tank_volume_m3 * 1000.0,
+            "L",
+        ),
+        (
+            "喷气增焓经济器 UA",
+            config.cycle.economized_vapor_injection.economizer_ua_w_k,
+            "W/K",
+        ),
+        (
+            "跨临界 CO₂ 高侧设定",
+            config.cycle.transcritical_co2.high_side_pressure_setpoint_pa / 1.0e6,
+            "MPa(a)",
+        ),
+        (
+            "跨临界 CO₂ 气体冷却器出口端差",
+            config.cycle.transcritical_co2.gas_cooler_outlet_approach_k,
+            "℃",
+        ),
+        (
+            "跨临界 CO₂ 低压接收器容积",
+            config.cycle.transcritical_co2.receiver_volume_m3 * 1000.0,
+            "L",
+        ),
+        (
+            "跨临界 CO₂ 喷射器架构",
+            config.cycle.transcritical_co2.ejector_enabled,
+            "",
+        ),
         (
             "液体回路拓扑",
             "混合水箱参与循环" if config.tank.in_loop else "水箱旁通直通循环",
@@ -77,6 +236,20 @@ def _engineering_config_fields(
         ("温度设定值", config.tank.setpoint_k - 273.15, "°C"),
         ("启动初温", config.tank.initial_temperature_k - 273.15, "°C"),
         ("环境温度", config.ambient_temperature_k - 273.15, "°C"),
+        (
+            "冷凝器有效外部热汇",
+            config.effective_condenser_sink_temperature_k - 273.15,
+            "°C",
+        ),
+        (
+            "冷凝器热汇边界模式",
+            (
+                "独立外部热汇"
+                if config.condenser_sink_temperature_k is not None
+                else "跟随环境温度"
+            ),
+            "",
+        ),
         ("冷媒", config.refrigerant.name, ""),
         ("冷却液", config.coolant.name, ""),
         ("仿真时长", config.solver.duration_s, "s"),
@@ -224,6 +397,228 @@ def apply_engineering_inputs(
     """Copy a config and apply web-form values expressed in engineering units."""
 
     payload = source.model_dump(mode="python")
+    if "cycle_mode" in values:
+        payload["cycle"]["mode"] = RefrigerationCycleMode(values["cycle_mode"])
+    cycle_updates = (
+        (
+            "two_stage_intermediate_pressure_ratio",
+            "two_stage",
+            "intermediate_pressure_ratio",
+            1.0,
+            0.0,
+        ),
+        (
+            "two_stage_intercooler_effectiveness_percent",
+            "two_stage",
+            "intercooler_effectiveness",
+            0.01,
+            0.0,
+        ),
+        (
+            "two_stage_intercooler_approach_k",
+            "two_stage",
+            "intercooler_approach_k",
+            1.0,
+            0.0,
+        ),
+        (
+            "two_stage_high_stage_displacement_ratio",
+            "two_stage",
+            "high_stage_displacement_ratio",
+            1.0,
+            0.0,
+        ),
+        (
+            "two_stage_low_stage_efficiency_multiplier",
+            "two_stage",
+            "low_stage_efficiency_multiplier",
+            1.0,
+            0.0,
+        ),
+        (
+            "two_stage_high_stage_efficiency_multiplier",
+            "two_stage",
+            "high_stage_efficiency_multiplier",
+            1.0,
+            0.0,
+        ),
+        (
+            "cascade_interface_temperature_c",
+            "cascade",
+            "cascade_interface_temperature_k",
+            1.0,
+            273.15,
+        ),
+        (
+            "cascade_approach_k",
+            "cascade",
+            "cascade_approach_k",
+            1.0,
+            0.0,
+        ),
+        (
+            "cascade_low_stage_charge_kg",
+            "cascade",
+            "low_stage_charge_kg",
+            1.0,
+            0.0,
+        ),
+        (
+            "cascade_high_stage_charge_kg",
+            "cascade",
+            "high_stage_charge_kg",
+            1.0,
+            0.0,
+        ),
+        (
+            "auto_cascade_total_charge_kg",
+            "auto_cascade",
+            "total_charge_kg",
+            1.0,
+            0.0,
+        ),
+        (
+            "auto_cascade_separator_volume_l",
+            "auto_cascade",
+            "phase_separator_volume_m3",
+            0.001,
+            0.0,
+        ),
+        (
+            "auto_cascade_separator_efficiency_percent",
+            "auto_cascade",
+            "phase_separator_efficiency",
+            0.01,
+            0.0,
+        ),
+        (
+            "auto_cascade_internal_hx_ua_w_k",
+            "auto_cascade",
+            "internal_hx_ua_w_k",
+            1.0,
+            0.0,
+        ),
+        (
+            "auto_cascade_internal_hx_wall_capacity_kj_k",
+            "auto_cascade",
+            "internal_hx_wall_capacity_j_k",
+            1000.0,
+            0.0,
+        ),
+        (
+            "evi_intermediate_pressure_ratio",
+            "economized_vapor_injection",
+            "intermediate_pressure_ratio",
+            1.0,
+            0.0,
+        ),
+        (
+            "evi_nominal_injection_percent",
+            "economized_vapor_injection",
+            "nominal_injection_fraction",
+            0.01,
+            0.0,
+        ),
+        (
+            "evi_flash_tank_volume_l",
+            "economized_vapor_injection",
+            "flash_tank_volume_m3",
+            0.001,
+            0.0,
+        ),
+        (
+            "evi_economizer_ua_w_k",
+            "economized_vapor_injection",
+            "economizer_ua_w_k",
+            1.0,
+            0.0,
+        ),
+        (
+            "parallel_circuit_count",
+            "parallel_dual_circuit",
+            "circuit_count",
+            1.0,
+            0.0,
+        ),
+        (
+            "parallel_lead_lag_rotation_s",
+            "parallel_dual_circuit",
+            "lead_lag_rotation_s",
+            1.0,
+            0.0,
+        ),
+        (
+            "parallel_per_circuit_charge_kg",
+            "parallel_dual_circuit",
+            "per_circuit_charge_kg",
+            1.0,
+            0.0,
+        ),
+        (
+            "co2_high_side_pressure_mpa",
+            "transcritical_co2",
+            "high_side_pressure_setpoint_pa",
+            1.0e6,
+            0.0,
+        ),
+        (
+            "co2_gas_cooler_approach_k",
+            "transcritical_co2",
+            "gas_cooler_outlet_approach_k",
+            1.0,
+            0.0,
+        ),
+        (
+            "co2_receiver_volume_l",
+            "transcritical_co2",
+            "receiver_volume_m3",
+            0.001,
+            0.0,
+        ),
+    )
+    for input_key, branch, field, scale, offset in cycle_updates:
+        if input_key in values:
+            payload["cycle"][branch][field] = (
+                float(values[input_key]) * scale + offset
+            )
+    for input_key, target_field, stage_name in (
+        (
+            "cascade_low_stage_refrigerant",
+            "low_stage_refrigerant_name",
+            "低温级",
+        ),
+        (
+            "cascade_high_stage_refrigerant",
+            "high_stage_refrigerant_name",
+            "高温级",
+        ),
+    ):
+        if input_key not in values:
+            continue
+        cascade_refrigerant_name = str(values[input_key]).strip()
+        if cascade_refrigerant_name.upper() == "R77":
+            raise ValueError(
+                f"R77 不是有效冷媒编号；复叠{stage_name}若使用二氧化碳也必须明确写 R744（CO2）"
+            )
+        payload["cycle"]["cascade"][target_field] = cascade_refrigerant_name
+    if "auto_cascade_components" in values:
+        payload["cycle"]["auto_cascade"]["mixture"]["components"] = tuple(
+            str(component).strip()
+            for component in values["auto_cascade_components"]
+        )
+    if "auto_cascade_mass_fractions" in values:
+        payload["cycle"]["auto_cascade"]["mixture"][
+            "overall_mass_fractions"
+        ] = tuple(float(value) for value in values["auto_cascade_mass_fractions"])
+    if "auto_cascade_fixed_composition_reference" in values:
+        reference_name = values["auto_cascade_fixed_composition_reference"]
+        payload["cycle"]["auto_cascade"][
+            "fixed_composition_reference_name"
+        ] = None if reference_name is None else str(reference_name).strip()
+    if "co2_ejector_enabled" in values:
+        payload["cycle"]["transcritical_co2"]["ejector_enabled"] = bool(
+            values["co2_ejector_enabled"]
+        )
     if "load_kw" in values:
         payload["load"]["rated_power_w"] = float(values["load_kw"]) * 1000.0
     if "tank_l" in values:
@@ -240,6 +635,18 @@ def apply_engineering_inputs(
         payload["tank"]["initial_temperature_k"] = float(values["initial_c"]) + 273.15
     if "ambient_c" in values:
         payload["ambient_temperature_k"] = float(values["ambient_c"]) + 273.15
+    if "independent_condenser_sink" in values:
+        independent_sink = bool(values["independent_condenser_sink"])
+        if independent_sink:
+            if "condenser_sink_c" not in values:
+                raise ValueError(
+                    "independent condenser sink requires condenser_sink_c"
+                )
+            payload["condenser_sink_temperature_k"] = (
+                float(values["condenser_sink_c"]) + 273.15
+            )
+        else:
+            payload["condenser_sink_temperature_k"] = None
     if "duration_s" in values:
         payload["solver"]["duration_s"] = float(values["duration_s"])
     if "output_period_s" in values:

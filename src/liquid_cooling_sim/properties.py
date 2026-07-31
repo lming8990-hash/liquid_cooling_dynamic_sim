@@ -66,6 +66,42 @@ def _refrigerant_backend_spec(fluid_name: str) -> _RefrigerantBackendSpec:
             "CarbonDioxide",
             model_description="CoolProp HEOS R744/CO2",
         ),
+        "R404A": _RefrigerantBackendSpec(
+            "R404A.mix",
+            model_description="CoolProp HEOS predefined fixed-composition R404A blend",
+        ),
+        "R407C": _RefrigerantBackendSpec(
+            "R407C.mix",
+            model_description="CoolProp HEOS predefined fixed-composition R407C blend",
+        ),
+        "R448A": _RefrigerantBackendSpec(
+            "R448A.mix",
+            model_description="CoolProp HEOS predefined fixed-composition R448A blend",
+        ),
+        "R449A": _RefrigerantBackendSpec(
+            "R449A.mix",
+            model_description="CoolProp HEOS predefined fixed-composition R449A blend",
+        ),
+        "R507A": _RefrigerantBackendSpec(
+            "R507A.mix",
+            model_description="CoolProp HEOS predefined fixed-composition R507A blend",
+        ),
+        "R508B": _RefrigerantBackendSpec(
+            "R508B.mix",
+            model_description="CoolProp HEOS predefined fixed-composition R508B blend",
+        ),
+        "R513A": _RefrigerantBackendSpec(
+            "R513A.mix",
+            model_description="CoolProp HEOS predefined fixed-composition R513A blend",
+        ),
+        "R441A": _RefrigerantBackendSpec(
+            "R441A.mix",
+            model_description="CoolProp HEOS predefined fixed-composition R441A blend",
+        ),
+        "R445A": _RefrigerantBackendSpec(
+            "R445A.mix",
+            model_description="CoolProp HEOS predefined fixed-composition R445A blend",
+        ),
         # ASHRAE composition is 21.5/78.5 mass-% R32/R1234yf. CoolProp 8.0
         # exposes it as a predefined mixture with the required .mix suffix.
         "R454C": _RefrigerantBackendSpec(
@@ -97,6 +133,18 @@ def _refrigerant_backend_spec(fluid_name: str) -> _RefrigerantBackendSpec:
         ),
     }
     aliases["R454C.MIX"] = aliases["R454C"]
+    for designation in (
+        "R404A",
+        "R407C",
+        "R448A",
+        "R449A",
+        "R507A",
+        "R508B",
+        "R513A",
+        "R441A",
+        "R445A",
+    ):
+        aliases[f"{designation}.MIX"] = aliases[designation]
     if normalized.upper() == "R77":
         raise PropertyError(
             "R77 is not a CoolProp/ASHRAE refrigerant designation in this model; "
@@ -149,13 +197,38 @@ class CoolPropRefrigerantBackend:
                     )
         except Exception as exc:  # pragma: no cover - CoolProp message varies by platform
             raise PropertyError(f"cannot initialize refrigerant {fluid_name!r}: {exc}") from exc
+        mixture_critical_point = None
         if specification.critical_pressure_pa is None:
             try:
                 self.critical_pressure_pa = float(self._state.p_critical())
-            except Exception as exc:  # pragma: no cover - CoolProp message varies by platform
-                raise PropertyError(
-                    f"cannot determine refrigerant {fluid_name!r} critical pressure: {exc}"
-                ) from exc
+            except Exception as scalar_critical_error:
+                # Several predefined blends expose multiple critical loci in
+                # CoolProp 8.  Select the stable positive point with the
+                # highest pressure instead of rejecting an otherwise usable
+                # fixed-composition property model.
+                try:
+                    stable_points = [
+                        point
+                        for point in self._state.all_critical_points()
+                        if bool(point.stable)
+                        and isfinite(float(point.p))
+                        and float(point.p) > 0.0
+                        and isfinite(float(point.T))
+                        and float(point.T) > 0.0
+                    ]
+                    if not stable_points:
+                        raise ValueError("no stable positive critical point")
+                    mixture_critical_point = max(
+                        stable_points,
+                        key=lambda point: float(point.p),
+                    )
+                    self.critical_pressure_pa = float(mixture_critical_point.p)
+                except Exception as critical_locus_error:  # pragma: no cover
+                    raise PropertyError(
+                        f"cannot determine refrigerant {fluid_name!r} critical pressure: "
+                        f"{scalar_critical_error}; critical-locus fallback: "
+                        f"{critical_locus_error}"
+                    ) from critical_locus_error
         else:
             self.critical_pressure_pa = specification.critical_pressure_pa
         if not isfinite(self.critical_pressure_pa) or self.critical_pressure_pa <= 0.0:
@@ -163,7 +236,11 @@ class CoolPropRefrigerantBackend:
                 f"refrigerant {fluid_name!r} critical pressure is not finite and positive"
             )
         try:
-            self.critical_temperature_k = float(self._state.T_critical())
+            self.critical_temperature_k = (
+                float(mixture_critical_point.T)
+                if mixture_critical_point is not None
+                else float(self._state.T_critical())
+            )
         except Exception:
             # Some mixture backends expose several critical loci and therefore
             # have no single scalar critical temperature.  Pure-fluid R744

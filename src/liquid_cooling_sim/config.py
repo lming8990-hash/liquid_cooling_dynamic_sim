@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 
 class StrictModel(BaseModel):
@@ -23,6 +23,243 @@ class ScenarioId(StrEnum):
     COMPRESSOR_LOCKOUT = "compressor_lockout"
     PID_COMPARE = "pid_compare"
     LOW_FLOW_FREEZE = "low_flow_freeze"
+
+
+class RefrigerationCycleMode(StrEnum):
+    """Supported refrigeration-cycle architectures.
+
+    ``single_stage`` is the original fully coupled moving-boundary model.
+    ``two_stage_compression`` adds a finite conserved interstage inventory to
+    the low/high-side inventories and resolves separate stage flows and speed
+    inertia.  The five additional architectures use an explicitly labelled
+    system-level equivalent reference solve; their topology-specific refrigerant
+    inventories, pressures, and cycle points are not resolved.
+    """
+
+    SINGLE_STAGE = "single_stage"
+    PARALLEL_DUAL_CIRCUIT = "parallel_dual_circuit"
+    TWO_STAGE_COMPRESSION = "two_stage_compression"
+    ECONOMIZED_VAPOR_INJECTION = "economized_vapor_injection"
+    CASCADE = "cascade"
+    AUTO_CASCADE = "auto_cascade"
+    TRANSCRITICAL_CO2 = "transcritical_co2"
+
+
+class TwoStageCompressionConfig(StrictModel):
+    """Lumped two-stage compression and finite interstage inventory parameters."""
+
+    intermediate_pressure_ratio: float = Field(default=1.0, ge=0.60, le=1.60)
+    intercooler_effectiveness: float = Field(default=0.85, ge=0.0, le=1.0)
+    intercooler_approach_k: float = Field(default=5.0, gt=0.1, le=60.0)
+    high_stage_displacement_ratio: float = Field(default=0.65, gt=0.05, le=3.0)
+    low_stage_efficiency_multiplier: float = Field(default=1.0, gt=0.50, le=1.30)
+    high_stage_efficiency_multiplier: float = Field(default=1.0, gt=0.50, le=1.30)
+    intermediate_volume_m3: float = Field(default=5.0e-4, gt=1.0e-6, le=0.05)
+    high_to_intermediate_equalization_conductance_kg_s_pa: float = Field(
+        default=4.0e-9,
+        ge=0.0,
+        le=1.0e-5,
+    )
+    intermediate_to_low_equalization_conductance_kg_s_pa: float = Field(
+        default=4.0e-9,
+        ge=0.0,
+        le=1.0e-5,
+    )
+    intermediate_pressure_control_gain: float = Field(
+        default=0.35,
+        ge=0.0,
+        le=5.0,
+    )
+    low_stage_speed_ramp_s: float = Field(default=8.0, gt=0.0, le=300.0)
+    high_stage_speed_ramp_s: float = Field(default=8.0, gt=0.0, le=300.0)
+
+
+class CascadeCycleConfig(StrictModel):
+    """Inputs and aggregate charges for system-equivalent cascade operation.
+
+    The current runtime does not solve independent LT/HT refrigerant states or
+    a finite-capacity cascade heat-exchanger wall.
+    """
+
+    low_stage_refrigerant_name: str = Field(default="R23", min_length=1)
+    high_stage_refrigerant_name: str = Field(default="R134a", min_length=1)
+    cascade_interface_temperature_k: float = Field(
+        default=273.15,
+        gt=180.0,
+        lt=360.0,
+    )
+    cascade_approach_k: float = Field(default=5.0, gt=0.1, le=40.0)
+    low_stage_charge_kg: float = Field(default=1.0, gt=0.0)
+    high_stage_charge_kg: float = Field(default=1.0, gt=0.0)
+
+    @model_validator(mode="after")
+    def normalized_refrigerant_name(self) -> "CascadeCycleConfig":
+        if not self.low_stage_refrigerant_name.strip():
+            raise ValueError("cascade low-stage refrigerant name must not be blank")
+        if not self.high_stage_refrigerant_name.strip():
+            raise ValueError("cascade high-stage refrigerant name must not be blank")
+        return self
+
+
+class MixtureDefinition(StrictModel):
+    """Overall feed composition for system-equivalent auto-cascade accounting.
+
+    Fractions are mass based and remain aggregate conservation data only.  They
+    are not applied as a fixed composition to every local inventory because a
+    real phase separator creates different local compositions.
+    """
+
+    components: tuple[str, ...] = ("R134a", "R23")
+    overall_mass_fractions: tuple[float, ...] = (0.55, 0.45)
+    basis: Literal["mass"] = "mass"
+    model: Literal["compositional"] = "compositional"
+
+    @model_validator(mode="after")
+    def validate_composition(self) -> "MixtureDefinition":
+        if len(self.components) != 2:
+            raise ValueError(
+                "self-cascade schema v1 requires exactly two components"
+            )
+        normalized = tuple(component.strip() for component in self.components)
+        if any(not component for component in normalized):
+            raise ValueError("self-cascade component names must not be blank")
+        if len({component.upper() for component in normalized}) != len(normalized):
+            raise ValueError("self-cascade component names must be unique")
+        if len(self.overall_mass_fractions) != len(normalized):
+            raise ValueError("self-cascade components and mass fractions must align")
+        if any(fraction <= 0.0 or fraction >= 1.0 for fraction in self.overall_mass_fractions):
+            raise ValueError("self-cascade mass fractions must lie strictly between 0 and 1")
+        if abs(sum(self.overall_mass_fractions) - 1.0) > 1.0e-9:
+            raise ValueError("self-cascade mass fractions must sum to 1")
+        object.__setattr__(self, "components", normalized)
+        return self
+
+
+class AutoCascadeCycleConfig(StrictModel):
+    """Inputs for system-equivalent auto-cascade aggregate accounting.
+
+    Local phase compositions, separator inventory, and internal branches remain
+    outside the current solver state vector.
+    """
+
+    mixture: MixtureDefinition = Field(default_factory=MixtureDefinition)
+    fixed_composition_reference_name: str | None = None
+    total_charge_kg: float = Field(default=1.2, gt=0.0)
+    phase_separator_volume_m3: float = Field(default=0.002, gt=0.0)
+    phase_separator_efficiency: float = Field(default=0.90, ge=0.0, le=1.0)
+    internal_hx_ua_w_k: float = Field(default=800.0, gt=0.0)
+    internal_hx_wall_capacity_j_k: float = Field(default=12_000.0, gt=0.0)
+
+    @model_validator(mode="after")
+    def normalize_reference_name(self) -> "AutoCascadeCycleConfig":
+        if self.fixed_composition_reference_name is None:
+            return self
+        normalized = self.fixed_composition_reference_name.strip().upper()
+        if not normalized:
+            raise ValueError(
+                "self-cascade fixed-composition reference name must not be blank"
+            )
+        object.__setattr__(self, "fixed_composition_reference_name", normalized)
+        return self
+
+
+class EconomizedVaporInjectionConfig(StrictModel):
+    """Inputs for system-equivalent vapor-injection mass-flow accounting.
+
+    The nominal injection split is algebraic; flash-tank inventory and
+    injection-port enthalpy dynamics are not topology-resolved.
+    """
+
+    intermediate_pressure_ratio: float = Field(default=1.0, ge=0.60, le=1.60)
+    nominal_injection_fraction: float = Field(default=0.15, ge=0.0, le=0.60)
+    flash_tank_volume_m3: float = Field(default=0.0015, gt=0.0)
+    economizer_ua_w_k: float = Field(default=500.0, gt=0.0)
+
+
+class ParallelDualCircuitConfig(StrictModel):
+    """Inputs and constant charges for system-equivalent parallel circuits.
+
+    Independent pressure inventories and shared heat-exchanger coupling are not
+    topology-resolved by the current runtime.
+    """
+
+    circuit_count: Literal[2] = 2
+    lead_lag_rotation_s: float = Field(default=3600.0, ge=0.0)
+    per_circuit_charge_kg: float = Field(default=0.8, gt=0.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def require_exactly_two_circuits(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            circuit_count = data.get("circuit_count", 2)
+            if circuit_count not in (2, "2"):
+                raise ValueError(
+                    "parallel_dual_circuit is explicitly a two-circuit "
+                    "architecture; schema_version=1 requires circuit_count=2. "
+                    "Legacy JSON values 3 or 4 must be migrated to a future "
+                    "multi-circuit architecture instead of being loaded here."
+                )
+        return data
+
+
+class TranscriticalCO2CycleConfig(StrictModel):
+    """R744 study inputs around a subcritical system-equivalent reference.
+
+    The current runtime does not solve a transcritical gas cooler or optimized
+    high-side pressure.  Enabling the ejector still requires a dedicated solver
+    and is explicitly refused.
+    """
+
+    high_side_pressure_setpoint_pa: float = Field(
+        default=9_000_000.0,
+        gt=7_377_300.0,
+        le=15_000_000.0,
+    )
+    gas_cooler_outlet_approach_k: float = Field(default=5.0, gt=0.1, le=40.0)
+    receiver_volume_m3: float = Field(default=0.002, gt=0.0)
+    ejector_enabled: bool = False
+
+
+class RefrigerationCycleConfig(StrictModel):
+    """Select the refrigeration architecture without changing the public API."""
+
+    mode: RefrigerationCycleMode = RefrigerationCycleMode.SINGLE_STAGE
+    two_stage: TwoStageCompressionConfig = Field(
+        default_factory=TwoStageCompressionConfig
+    )
+    cascade: CascadeCycleConfig = Field(default_factory=CascadeCycleConfig)
+    auto_cascade: AutoCascadeCycleConfig = Field(
+        default_factory=AutoCascadeCycleConfig
+    )
+    economized_vapor_injection: EconomizedVaporInjectionConfig = Field(
+        default_factory=EconomizedVaporInjectionConfig
+    )
+    parallel_dual_circuit: ParallelDualCircuitConfig = Field(
+        default_factory=ParallelDualCircuitConfig
+    )
+    transcritical_co2: TranscriticalCO2CycleConfig = Field(
+        default_factory=TranscriticalCO2CycleConfig
+    )
+
+    @property
+    def transient_support_level(self) -> str:
+        if self.mode == RefrigerationCycleMode.SINGLE_STAGE:
+            return "full"
+        if self.mode == RefrigerationCycleMode.TWO_STAGE_COMPRESSION:
+            return "equivalent"
+        if (
+            self.mode == RefrigerationCycleMode.TRANSCRITICAL_CO2
+            and self.transcritical_co2.ejector_enabled
+        ):
+            return "architecture_only"
+        return "system_equivalent"
+
+    @property
+    def can_run_transient(self) -> bool:
+        return not (
+            self.mode == RefrigerationCycleMode.TRANSCRITICAL_CO2
+            and self.transcritical_co2.ejector_enabled
+        )
 
 
 class CoolantConfig(StrictModel):
@@ -352,7 +589,17 @@ class SolverConfig(StrictModel):
 
 
 class SimulationConfig(StrictModel):
+    # Runtime-only separation between the liquid-system ambient and the
+    # condenser external heat sink.  It is deliberately a private attribute:
+    # schema_version=1 JSON continues to describe the public, user-configured
+    # ambient boundary, while a documented system-equivalent projection may
+    # constrain only its internal reference condenser to a calibrated sink.
+    _runtime_condenser_sink_temperature_k: float | None = PrivateAttr(
+        default=None
+    )
+
     schema_version: int = Field(default=1, ge=1, le=1)
+    cycle: RefrigerationCycleConfig = Field(default_factory=RefrigerationCycleConfig)
     refrigerant: RefrigerantConfig = Field(default_factory=RefrigerantConfig)
     coolant: CoolantConfig = Field(default_factory=CoolantConfig)
     tank: TankConfig = Field(default_factory=TankConfig)
@@ -380,6 +627,30 @@ class SimulationConfig(StrictModel):
     protection: ProtectionConfig = Field(default_factory=ProtectionConfig)
     solver: SolverConfig = Field(default_factory=SolverConfig)
     ambient_temperature_k: float = Field(default=303.15, gt=150.0, lt=450.0)
+    condenser_sink_temperature_k: float | None = Field(
+        default=None,
+        gt=150.0,
+        lt=450.0,
+    )
+
+    @property
+    def effective_condenser_sink_temperature_k(self) -> float:
+        """Return the external sink used by the condenser energy balance.
+
+        Normal public configurations may leave ``condenser_sink_temperature_k``
+        unset so the condenser follows ``ambient_temperature_k``.  Water-cooled
+        condensers and constrained subcritical references can instead configure
+        an independent external sink without changing the liquid-side tank
+        ambient.  A runtime projection remains the highest-priority override.
+        """
+
+        override = self._runtime_condenser_sink_temperature_k
+        if override is not None:
+            return float(override)
+        configured_sink = self.condenser_sink_temperature_k
+        if configured_sink is not None:
+            return float(configured_sink)
+        return float(self.ambient_temperature_k)
 
 
 def default_config() -> SimulationConfig:

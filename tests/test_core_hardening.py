@@ -310,7 +310,7 @@ class CoreHardeningTests(unittest.TestCase):
             solve_calls += 1
             final = np.asarray(y0, dtype=float).copy()
             if solve_calls == 1:
-                final[:-2] = crossed.as_array()
+                final[:-2] = crossed.as_array()[: final.size - 2]
                 final[-2] = refrigerant_energy_delta
                 final[-1] = refrigerant_energy_delta
             return SimpleNamespace(

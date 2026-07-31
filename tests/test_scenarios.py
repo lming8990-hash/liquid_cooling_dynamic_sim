@@ -3,7 +3,11 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from liquid_cooling_sim.config import ScenarioId, default_config
+from liquid_cooling_sim.config import (
+    RefrigerationCycleMode,
+    ScenarioId,
+    default_config,
+)
 from liquid_cooling_sim.engine import EventRecord, SimulationResult, SolverDiagnostics
 from liquid_cooling_sim.scenarios import (
     ScenarioRunner,
@@ -196,6 +200,57 @@ class ScenarioTests(unittest.TestCase):
         self.assertTrue(row["model_state_limit_active"])
         self.assertEqual(row["status"], "completed_model_limited_qualitative")
 
+    def test_runner_prioritizes_completed_numerical_quality_failure(self) -> None:
+        frame = pd.DataFrame(
+            {
+                "time_s": [0.0, 1.0],
+                "tank_temperature_k": [303.15, 302.15],
+                "freeze_margin_k": [20.0, 20.0],
+                "high_pressure_pa": [1_000_000.0, 1_100_000.0],
+                "pid_output": [0.0, 0.1],
+                "eev_opening": [0.1, 0.2],
+                "hot_gas_opening": [0.0, 0.0],
+            }
+        )
+        result = SimulationResult(
+            frame,
+            {"completed": True, "model_state_limit_active": True},
+            [],
+            SolverDiagnostics(
+                success=True,
+                message="completed with a conservative mode switch",
+                method="BDF",
+                fallback_used=False,
+                function_evaluations=1,
+                runtime_s=0.1,
+                mass_drift_fraction=0.0,
+                energy_residual_fraction=0.0,
+                configured_charge_error_fraction=0.0,
+                maximum_pre_projection_mass_error_fraction=0.025,
+                maximum_pre_projection_energy_error_fraction=0.015,
+                maximum_projection_correction_norm=0.20,
+            ),
+        )
+
+        class FixedEngine:
+            def run(self, config, scenario):
+                return result
+
+        config = default_config()
+        config.solver.duration_s = 1.0
+        batch = ScenarioRunner(engine=FixedEngine()).run(
+            config,
+            ScenarioId.STARTUP_COOLDOWN,
+        )
+        row = batch.comparison.iloc[0]
+
+        self.assertTrue(row["completed"])
+        self.assertFalse(row["numerical_quality_passed"])
+        self.assertEqual(
+            row["status"],
+            "completed_numerical_quality_failed",
+        )
+
     def test_runner_kpis_use_setpoint_from_effective_config_helper(self) -> None:
         frame = pd.DataFrame(
             {
@@ -267,6 +322,22 @@ class ScenarioTests(unittest.TestCase):
             [spec.protection_enabled for spec in batch.specs.values()],
             [True, False],
         )
+
+    def test_advanced_cycle_low_flow_keeps_requested_architecture_configuration(self) -> None:
+        config = default_config()
+        config.cycle.mode = RefrigerationCycleMode.CASCADE
+
+        specs = build_scenario_specs(config, ScenarioId.LOW_FLOW_FREEZE)
+
+        self.assertEqual(len(specs), 2)
+        self.assertTrue(
+            all(spec.independent_low_temperature_preset_id is None for spec in specs)
+        )
+        self.assertTrue(
+            all(spec.refrigerant_charge_override_kg is None for spec in specs)
+        )
+        self.assertTrue(all(spec.setpoint_k == config.tank.setpoint_k for spec in specs))
+        self.assertTrue(all("当前配置" in spec.label for spec in specs))
 
     def test_tank_sweep_uses_required_volume_multipliers(self) -> None:
         specs = build_scenario_specs(default_config(), ScenarioId.TANK_SWEEP)
@@ -582,13 +653,32 @@ class ScenarioTests(unittest.TestCase):
         protected, unprotected = list(batch.runs.values())
         protected_spec = next(iter(batch.specs.values()))
 
-        self.assertTrue(protected.diagnostics.success)
+        self.assertFalse(protected.diagnostics.success)
         self.assertTrue(unprotected.diagnostics.success)
+        self.assertFalse(protected.summary["completed"])
+        self.assertTrue(unprotected.summary["completed"])
         self.assertTrue(protected.summary["steady_state_initialization_used"])
         self.assertTrue(unprotected.summary["steady_state_initialization_used"])
 
         trip_events = [event for event in protected.events if event.code == "safety_trip"]
         self.assertTrue(trip_events)
+        quality_gate_events = [
+            event
+            for event in protected.events
+            if event.code == "numerical_quality_gate_stop"
+        ]
+        self.assertEqual(len(quality_gate_events), 1)
+        self.assertLess(trip_events[0].time_s, quality_gate_events[0].time_s)
+        self.assertAlmostEqual(
+            float(protected.time_series["time_s"].iloc[-1]),
+            quality_gate_events[0].time_s,
+        )
+        self.assertNotIn("solver_failure", {event.code for event in protected.events})
+        self.assertTrue(
+            protected.diagnostics.maximum_pre_projection_mass_error_fraction > 2.0e-4
+            or protected.diagnostics.maximum_pre_projection_energy_error_fraction > 2.0e-3
+            or protected.diagnostics.maximum_projection_correction_norm > 1.0e-2
+        )
         excitation_events = [
             event for event in protected.events if event.code == "flow_resistance_step"
         ]
@@ -613,6 +703,22 @@ class ScenarioTests(unittest.TestCase):
             float(unprotected_post.min()),
             float(protected_post.min()) - 0.2,
         )
+        protected_comparison = batch.comparison.loc[
+            batch.comparison["case"] == protected_spec.label
+        ].iloc[0]
+        self.assertEqual(
+            protected_comparison["status"],
+            "incomplete_partial_diagnostic",
+        )
+        self.assertFalse(bool(protected_comparison["numerical_quality_passed"]))
+        for key in (
+            "peak_absolute_error_k",
+            "iae_k_s",
+            "minimum_freeze_margin_k",
+            "maximum_high_pressure_pa",
+            "recovery_time_s",
+        ):
+            self.assertTrue(pd.isna(protected_comparison[key]), key)
 
 
 if __name__ == "__main__":

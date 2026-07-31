@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
-from math import exp, isfinite
+from math import exp, isfinite, log, sqrt
 from time import perf_counter
 from typing import Callable
 
@@ -11,8 +11,20 @@ import numpy as np
 import pandas as pd
 from pydantic import Field, model_validator
 
-from .components import CompressorModel, PumpModel, ThermoState, ValveModel
-from .config import ScenarioId, SimulationConfig, StrictModel
+from .components import (
+    CompressorModel,
+    CompressorResult,
+    PumpModel,
+    ThermoState,
+    TwoStageCompressorModel,
+    ValveModel,
+)
+from .config import (
+    RefrigerationCycleMode,
+    ScenarioId,
+    SimulationConfig,
+    StrictModel,
+)
 from .controls import (
     ActuatorTargets,
     CompressorRuntimeState,
@@ -26,7 +38,15 @@ from .controls import (
     advance_control_sample,
     map_temperature_demand,
 )
+from .cycle_runtime import (
+    build_cycle_runtime_projection,
+    equivalent_model_boundary_message,
+    transform_reference_summary,
+    transform_reference_time_series,
+    uses_system_equivalent_runtime,
+)
 from .moving_boundary import (
+    IntermediateInventoryModel,
     InventoryFlows,
     MovingBoundaryModel,
     MovingBoundaryState,
@@ -46,6 +66,9 @@ except ImportError:  # pragma: no cover - exercised only during incomplete insta
 _MINIMUM_LOW_PRESSURE_PA = 50_000.0
 _MINIMUM_PRESSURE_RATIO = 1.001
 _MINIMUM_HIGH_PRESSURE_HEADROOM_PA = 500_000.0
+PRE_PROJECTION_MASS_LIMIT_FRACTION = 2.0e-4
+PRE_PROJECTION_ENERGY_LIMIT_FRACTION = 2.0e-3
+PROJECTION_CORRECTION_NORM_LIMIT = 1.0e-2
 
 
 def _signed_cycle_temperature_differences_k(
@@ -256,6 +279,54 @@ class EventRecord:
     message: str
 
 
+_SYSTEM_EQUIVALENT_REFERENCE_EVENT_CODES = frozenset(
+    {
+        "high_pressure_trip",
+        "low_pressure_trip",
+        "sensor_fault",
+        "protection_latched",
+        "safety_trip",
+        "two_stage_pressure_order_trip",
+    }
+)
+
+
+def _scope_system_equivalent_reference_event(event: EventRecord) -> EventRecord:
+    """Keep reference-cycle safety evidence out of the selected-cycle namespace."""
+
+    if event.code not in _SYSTEM_EQUIVALENT_REFERENCE_EVENT_CODES:
+        return event
+    return replace(
+        event,
+        code=f"reference_{event.code}",
+        message=f"参考求解器：{event.message}",
+    )
+
+
+def _scope_system_equivalent_reference_alarms(frame: pd.DataFrame) -> pd.DataFrame:
+    """Namespace reference refrigeration alarms retained in projected rows."""
+
+    if frame.empty or "alarms" not in frame:
+        return frame
+
+    def scoped(value: object) -> object:
+        if not isinstance(value, str) or not value:
+            return value
+        return ",".join(
+            (
+                f"reference_{code}"
+                if code in _SYSTEM_EQUIVALENT_REFERENCE_EVENT_CODES
+                else code
+            )
+            for item in value.split(",")
+            if (code := item.strip())
+        )
+
+    scoped_frame = frame.copy()
+    scoped_frame["alarms"] = scoped_frame["alarms"].map(scoped)
+    return scoped_frame
+
+
 @dataclass(frozen=True)
 class SolverDiagnostics:
     success: bool
@@ -271,6 +342,14 @@ class SolverDiagnostics:
     maximum_pre_projection_mass_error_fraction: float = 0.0
     maximum_pre_projection_energy_error_fraction: float = 0.0
     maximum_projection_correction_norm: float = 0.0
+    cycle_mode: str | None = None
+    support_level: str | None = None
+    reference_solver_mode: str | None = None
+    property_fluid: str | None = None
+    assumptions: tuple[str, ...] = ()
+    reference_mass_drift_fraction: float | None = None
+    reference_energy_residual_fraction: float | None = None
+    reference_configured_charge_error_fraction: float | None = None
 
 
 @dataclass(frozen=True)
@@ -302,6 +381,10 @@ class _ContinuousState:
     hot_gas_opening: float
     heater_output_w: float
     compressor_speed_fraction: float
+    intermediate_pressure_pa: float
+    intermediate_enthalpy_j_kg: float
+    low_stage_compressor_speed_fraction: float
+    high_stage_compressor_speed_fraction: float
 
     def as_array(self) -> np.ndarray:
         return np.asarray([getattr(self, item.name) for item in fields(self)], dtype=float)
@@ -345,6 +428,7 @@ class _SteadyInitialization:
     scaled_derivative_inf_norm: float
     mass_error_fraction: float
     function_evaluations: int
+    optimizer_converged: bool = True
 
 
 @dataclass(frozen=True)
@@ -375,6 +459,23 @@ class _Physics:
     pressure_equalization_mass_flow_kg_s: float
     evaporating_saturation_temperature_k: float
     condensing_saturation_temperature_k: float
+    cycle_mode: str
+    intermediate_pressure_pa: float
+    low_stage_discharge_state: ThermoState | None
+    intercooler_outlet_state: ThermoState | None
+    low_stage_power_w: float
+    high_stage_power_w: float
+    intercooler_heat_w: float
+    low_stage_mass_flow_kg_s: float
+    high_stage_mass_flow_kg_s: float
+    intermediate_refrigerant_mass_kg: float
+    intermediate_refrigerant_energy_j: float
+    intermediate_mass_balance_residual_kg_s: float
+    intermediate_energy_balance_residual_w: float
+    high_to_intermediate_equalization_mass_flow_kg_s: float
+    intermediate_to_low_equalization_mass_flow_kg_s: float
+    low_stage_speed_target_fraction: float
+    high_stage_speed_target_fraction: float
 
 
 class _IntegrationFailure(RuntimeError):
@@ -393,6 +494,17 @@ class _IntegrationFailure(RuntimeError):
         self.fallback_used = len(attempted_methods) > 1
 
 
+class _NumericalQualityGateFailure(RuntimeError):
+    def __init__(
+        self,
+        failure_time_s: float,
+        failures: tuple[str, ...],
+    ) -> None:
+        super().__init__("numerical quality gate exceeded: " + "; ".join(failures))
+        self.failure_time_s = failure_time_s
+        self.failures = failures
+
+
 @dataclass(frozen=True)
 class _IntegrationOutcome:
     values: np.ndarray
@@ -404,6 +516,7 @@ class _IntegrationOutcome:
     saved_points: tuple[tuple[float, np.ndarray, float, float], ...]
     reached_time_s: float
     safety_event_code: str | None = None
+    topology_event_code: str | None = None
 
 
 class _CondenserApproachMonitor:
@@ -579,6 +692,110 @@ class SimulationEngine:
 
     def run(self, config: SimulationConfig, scenario: ScenarioSpec) -> SimulationResult:
         started = perf_counter()
+        if uses_system_equivalent_runtime(config):
+            try:
+                projection = build_cycle_runtime_projection(config)
+            except ValueError as exc:
+                refused = self._initialization_failure_result(
+                    started,
+                    exc,
+                    config=config,
+                    scenario=scenario,
+                )
+                refused_summary = dict(refused.summary)
+                refused_summary.update(
+                    {
+                        "cycle_mode": config.cycle.mode.value,
+                        "cycle_transient_support_level": (
+                            config.cycle.transient_support_level
+                        ),
+                        "support_level": config.cycle.transient_support_level,
+                        "reference_solver_mode": None,
+                        "property_fluid": config.refrigerant.name,
+                        "assumptions": (
+                            "ejector topology requires a dedicated two-phase "
+                            "ejector and receiver solver"
+                        ),
+                    }
+                )
+                refused_diagnostics = replace(
+                    refused.diagnostics,
+                    cycle_mode=config.cycle.mode.value,
+                    support_level=config.cycle.transient_support_level,
+                    property_fluid=config.refrigerant.name,
+                    assumptions=(
+                        "ejector topology requires a dedicated two-phase ejector "
+                        "and receiver solver",
+                    ),
+                )
+                return SimulationResult(
+                    refused.time_series,
+                    refused_summary,
+                    refused.events,
+                    refused_diagnostics,
+                )
+
+            reference_result = self.run(projection.reference_config, scenario)
+            frame = transform_reference_time_series(
+                reference_result.time_series,
+                projection,
+                config,
+            )
+            frame = _scope_system_equivalent_reference_alarms(frame)
+            summary = transform_reference_summary(
+                reference_result.summary,
+                projection,
+                config,
+                reference_result.time_series,
+            )
+            boundary_message = equivalent_model_boundary_message(projection)
+            events = [
+                EventRecord(
+                    0.0,
+                    "equivalent_model_boundary",
+                    "warning",
+                    boundary_message,
+                ),
+                *(
+                    _scope_system_equivalent_reference_event(event)
+                    for event in reference_result.events
+                ),
+            ]
+            events.sort(key=lambda event: event.time_s)
+            diagnostics = replace(
+                reference_result.diagnostics,
+                message=(
+                    f"{reference_result.diagnostics.message}; "
+                    "system-equivalent reference boundary applied"
+                ),
+                # These generic diagnostics would otherwise look like charge
+                # validation for the selected advanced topology.  Preserve the
+                # actual reference-solver values below and leave the public
+                # topology-level quantities explicitly unavailable.
+                mass_drift_fraction=float("nan"),
+                configured_charge_error_fraction=float("nan"),
+                warnings=tuple(
+                    dict.fromkeys(
+                        (*reference_result.diagnostics.warnings, boundary_message)
+                    )
+                ),
+                cycle_mode=projection.requested_mode.value,
+                support_level="system_equivalent",
+                reference_solver_mode=projection.reference_solver_mode.value,
+                property_fluid=projection.property_fluid,
+                assumptions=projection.assumptions,
+                reference_mass_drift_fraction=(
+                    reference_result.diagnostics.mass_drift_fraction
+                ),
+                reference_energy_residual_fraction=(
+                    reference_result.diagnostics.energy_residual_fraction
+                ),
+                reference_configured_charge_error_fraction=(
+                    reference_result.diagnostics.configured_charge_error_fraction
+                ),
+            )
+            return SimulationResult(frame, summary, events, diagnostics)
+
         try:
             run_config = build_effective_config(config, scenario)
         except ValueError as exc:
@@ -647,7 +864,17 @@ class SimulationEngine:
             )
         moving = MovingBoundaryModel(run_config, refrigerant)
         pump = PumpModel(run_config.pump)
-        compressor = CompressorModel(run_config.compressor)
+        compressor: CompressorModel | TwoStageCompressorModel
+        if (
+            run_config.cycle.mode
+            == RefrigerationCycleMode.TWO_STAGE_COMPRESSION
+        ):
+            compressor = TwoStageCompressorModel(
+                run_config.compressor,
+                run_config.cycle.two_stage,
+            )
+        else:
+            compressor = CompressorModel(run_config.compressor)
         eev = ValveModel(
             run_config.valves.eev_flow_coefficient,
             run_config.valves.leakage_fraction,
@@ -715,8 +942,15 @@ class SimulationEngine:
                 state = steady_initialization.state
                 initial_pid_output = steady_initialization.pid_output
             initial_inventory = moving.inventory(state.moving_boundary())
-            actual_initial_mass = (
-                initial_inventory.low_mass_kg + initial_inventory.high_mass_kg
+            (
+                actual_initial_mass,
+                actual_initial_energy,
+                _,
+                _,
+            ) = self._combined_refrigerant_inventory(
+                state,
+                moving,
+                run_config,
             )
             configured_charge_error = (
                 actual_initial_mass - configured_charge
@@ -726,9 +960,7 @@ class SimulationEngine:
                     f"requested charge {configured_charge:g} kg: initial inventory is "
                     "infeasible within model/configuration bounds"
                 )
-            target_refrigerant_energy = (
-                initial_inventory.low_energy_j + initial_inventory.high_energy_j
-            )
+            target_refrigerant_energy = actual_initial_energy
         except (PropertyError, FloatingPointError, RuntimeError, ValueError) as exc:
             return self._initialization_failure_result(
                 started,
@@ -866,14 +1098,34 @@ class SimulationEngine:
             )
         rows: list[dict[str, float | bool | str]] = []
         warnings: list[str] = []
+        if (
+            steady_initialization is not None
+            and not steady_initialization.optimizer_converged
+        ):
+            optimizer_warning = (
+                "running steady-state optimizer reached its evaluation budget, "
+                "but the candidate passed every explicit physical residual and "
+                "state-bound acceptance criterion"
+            )
+            warnings.append(optimizer_warning)
+            events.append(
+                EventRecord(
+                    0.0,
+                    "steady_state_optimizer_budget_reached",
+                    "warning",
+                    optimizer_warning,
+                )
+            )
         function_evaluations = 0
         fallback_used = False
         methods_used: list[str] = []
         success = True
         message = "completed"
         t = 0.0
+        quality_gate_grace_control_endpoints = 0
         next_output = 0.0
         cumulative_boundary_energy_j = 0.0
+        cumulative_boundary_energy_throughput_j = 0.0
         last_alarm_set: set[str] = set()
         last_lockout_reason = ""
         last_low_superheat_override = False
@@ -882,6 +1134,20 @@ class SimulationEngine:
         maximum_pre_projection_mass_error_fraction = 0.0
         maximum_pre_projection_energy_error_fraction = 0.0
         maximum_projection_correction_norm = 0.0
+        maximum_pre_projection_mass_error_time_s = 0.0
+        maximum_pre_projection_energy_error_time_s = 0.0
+        maximum_projection_correction_time_s = 0.0
+        maximum_projection_correction_source = "none"
+        two_stage_restart_remap_count = 0
+        maximum_restart_remap_mass_error_fraction = 0.0
+        maximum_restart_remap_energy_error_fraction = 0.0
+        maximum_restart_remap_correction_norm = 0.0
+        two_stage_pressure_order_remap_count = 0
+        maximum_pressure_order_remap_mass_error_fraction = 0.0
+        maximum_pressure_order_remap_energy_error_fraction = 0.0
+        two_stage_zone_simplex_remap_count = 0
+        maximum_zone_simplex_remap_mass_error_fraction = 0.0
+        maximum_zone_simplex_remap_energy_error_fraction = 0.0
         latest_pre_projection_mass_error_fraction = 0.0
         latest_pre_projection_energy_error_fraction = 0.0
         latest_projection_correction_norm = 0.0
@@ -890,7 +1156,7 @@ class SimulationEngine:
         analytic_steady_hold_duration_s = 0.0
         scenario_event_snapshot: dict[str, float | bool] = {}
         condenser_approach_monitor = _CondenserApproachMonitor(
-            run_config.ambient_temperature_k,
+            run_config.effective_condenser_sink_temperature_k,
             run_config.refrigerant.minimum_condenser_outlet_approach_k,
         )
 
@@ -991,6 +1257,13 @@ class SimulationEngine:
             nonlocal protection_state, last_alarm_set
             nonlocal pid_state, compressor_state, last_lockout_reason, command
             nonlocal eev_superheat_state, last_low_superheat_override
+            nonlocal state, maximum_projection_correction_norm
+            nonlocal maximum_projection_correction_time_s
+            nonlocal maximum_projection_correction_source
+            nonlocal two_stage_restart_remap_count
+            nonlocal maximum_restart_remap_mass_error_fraction
+            nonlocal maximum_restart_remap_energy_error_fraction
+            nonlocal maximum_restart_remap_correction_norm
 
             protection_result = control_sample.protection
             protection_state = protection_result.state
@@ -1036,6 +1309,177 @@ class SimulationEngine:
             mapped = control_sample.actuators
             decision = control_sample.compressor
             compressor_state = decision.state
+            if (
+                decision.changed
+                and compressor_state.running
+                and run_config.cycle.mode
+                == RefrigerationCycleMode.TWO_STAGE_COMPRESSION
+            ):
+                restart_order_invalid = not (
+                    state.low_pressure_pa
+                    < state.intermediate_pressure_pa
+                    < state.high_pressure_pa
+                )
+                restart_low_pressure_pa = state.low_pressure_pa
+                restart_intermediate_pressure_pa = (
+                    state.intermediate_pressure_pa
+                )
+                restart_high_pressure_pa = state.high_pressure_pa
+                if restart_order_invalid:
+                    ordered_pressures = sorted(
+                        (
+                            state.low_pressure_pa,
+                            state.intermediate_pressure_pa,
+                            state.high_pressure_pa,
+                        )
+                    )
+                    restart_low_pressure_pa = ordered_pressures[0]
+                    restart_high_pressure_pa = ordered_pressures[2]
+                    observed_span_pa = (
+                        restart_high_pressure_pa - restart_low_pressure_pa
+                    )
+                    minimum_restart_span_pa = 0.05 * max(
+                        float(np.mean(ordered_pressures)),
+                        _MINIMUM_LOW_PRESSURE_PA,
+                    )
+                    if observed_span_pa < minimum_restart_span_pa:
+                        center_pressure_pa = float(np.mean(ordered_pressures))
+                        restart_low_pressure_pa = max(
+                            center_pressure_pa - 0.5 * minimum_restart_span_pa,
+                            _MINIMUM_LOW_PRESSURE_PA,
+                        )
+                        restart_high_pressure_pa = min(
+                            center_pressure_pa + 0.5 * minimum_restart_span_pa,
+                            high_pressure_ceiling_pa,
+                        )
+                    restart_intermediate_pressure_pa = (
+                        restart_low_pressure_pa
+                        + 0.70
+                        * (
+                            restart_high_pressure_pa
+                            - restart_low_pressure_pa
+                        )
+                    )
+                intermediate_dew_k = refrigerant.saturation_temperature(
+                    restart_intermediate_pressure_pa,
+                    1.0,
+                )
+                minimum_start_enthalpy = refrigerant.state_pt(
+                    restart_intermediate_pressure_pa,
+                    intermediate_dew_k
+                    + run_config.cycle.two_stage.intercooler_approach_k,
+                ).enthalpy_j_kg
+                if (
+                    state.intermediate_enthalpy_j_kg < minimum_start_enthalpy
+                    or restart_order_invalid
+                ):
+                    pre_start_state = state
+                    remap_seed = replace(
+                        state,
+                        low_pressure_pa=restart_low_pressure_pa,
+                        intermediate_pressure_pa=(
+                            restart_intermediate_pressure_pa
+                        ),
+                        high_pressure_pa=restart_high_pressure_pa,
+                        intermediate_enthalpy_j_kg=max(
+                            state.intermediate_enthalpy_j_kg,
+                            minimum_start_enthalpy,
+                        ),
+                    )
+                    state = self._sanitize(
+                        self._project_charge(
+                            remap_seed,
+                            moving,
+                            initial_mass,
+                            run_config,
+                            target_refrigerant_energy,
+                            pre_start_state,
+                            high_pressure_ceiling_pa,
+                        ),
+                        run_config,
+                        high_pressure_ceiling_pa,
+                        moving,
+                    )
+                    remapped_mass, remapped_energy, _, _ = (
+                        self._combined_refrigerant_inventory(
+                            state,
+                            moving,
+                            run_config,
+                        )
+                    )
+                    remapped_mass_error = (
+                        remapped_mass - initial_mass
+                    ) / initial_mass
+                    remapped_energy_error = (
+                        remapped_energy - target_refrigerant_energy
+                    ) / max(abs(target_refrigerant_energy), 1.0)
+                    if (
+                        abs(remapped_mass_error) > 1.0e-8
+                        or abs(remapped_energy_error) > 1.0e-8
+                    ):
+                        raise RuntimeError(
+                            "two-stage restart remap could not conserve "
+                            "refrigerant mass and energy"
+                        )
+                    restart_correction_norm = float(
+                        np.linalg.norm(
+                            np.asarray(
+                                [
+                                    (
+                                        state.low_pressure_pa
+                                        - pre_start_state.low_pressure_pa
+                                    )
+                                    / 1.0e6,
+                                    (
+                                        state.high_pressure_pa
+                                        - pre_start_state.high_pressure_pa
+                                    )
+                                    / 1.0e6,
+                                    (
+                                        state.intermediate_pressure_pa
+                                        - pre_start_state.intermediate_pressure_pa
+                                    )
+                                    / 1.0e6,
+                                    (
+                                        state.intermediate_enthalpy_j_kg
+                                        - pre_start_state.intermediate_enthalpy_j_kg
+                                    )
+                                    / 1.0e5,
+                                ],
+                                dtype=float,
+                            )
+                        )
+                    )
+                    maximum_restart_remap_correction_norm = max(
+                        maximum_restart_remap_correction_norm,
+                        restart_correction_norm,
+                    )
+                    two_stage_restart_remap_count += 1
+                    maximum_restart_remap_mass_error_fraction = max(
+                        maximum_restart_remap_mass_error_fraction,
+                        abs(remapped_mass_error),
+                    )
+                    maximum_restart_remap_energy_error_fraction = max(
+                        maximum_restart_remap_energy_error_fraction,
+                        abs(remapped_energy_error),
+                    )
+                    events.append(
+                        EventRecord(
+                            sample_time_s,
+                            "two_stage_restart_inventory_remap",
+                            "warning",
+                            (
+                                "The finite interstage inventory reached the "
+                                "two-phase boundary while stopped. Before restart, "
+                                "it was conservatively remapped to a vapor-suction "
+                                "state while preserving total refrigerant mass and "
+                                "energy. This is a reduced-model mode switch, not a "
+                                "predicted hardware flash event. "
+                                f"Remap residuals: mass={remapped_mass_error:.3e}, "
+                                f"energy={remapped_energy_error:.3e}."
+                            ),
+                        )
+                    )
             lockout_remaining_s = 0.0
             if decision.blocked:
                 lockout_limit_s = (
@@ -1234,6 +1678,9 @@ class SimulationEngine:
                 cumulative_boundary_energy_j += (
                     baseline_boundary_power_w * event_time
                 )
+                cumulative_boundary_energy_throughput_j += (
+                    abs(baseline_boundary_power_w) * event_time
+                )
                 target_refrigerant_energy += (
                     baseline_refrigerant_storage_w * event_time
                 )
@@ -1330,6 +1777,7 @@ class SimulationEngine:
                 values = state.as_array()
                 interval_boundary_energy_j = 0.0
                 interval_refrigerant_energy_j = 0.0
+                interval_boundary_energy_throughput_j = 0.0
                 force_control_endpoint_event_row = False
                 for segment_end in segment_ends:
                     is_event_endpoint = bool(
@@ -1380,6 +1828,15 @@ class SimulationEngine:
                                 run_config.protection.enabled
                                 and not protection_state.latched
                             ),
+                            detect_pressure_order_events=(
+                                run_config.cycle.mode
+                                == RefrigerationCycleMode.TWO_STAGE_COMPRESSION
+                                and command.compressor_running
+                            ),
+                            detect_zone_topology_events=(
+                                run_config.cycle.mode
+                                == RefrigerationCycleMode.TWO_STAGE_COMPRESSION
+                            ),
                         )
                         values = integration.values
                         for (
@@ -1393,21 +1850,26 @@ class SimulationEngine:
                                 run_config,
                                 high_pressure_ceiling_pa,
                                 moving,
+                                enforce_interstage_order=command.compressor_running,
                             )
                             sample_physics = physics(
                                 sample_time_s, sample_state.as_array()
                             )
-                            sample_inventory = moving.inventory(
-                                sample_state.moving_boundary()
+                            (
+                                sample_mass,
+                                sample_energy,
+                                _,
+                                _,
+                            ) = self._combined_refrigerant_inventory(
+                                sample_state,
+                                moving,
+                                run_config,
                             )
                             sample_mass_error = (
-                                sample_inventory.low_mass_kg
-                                + sample_inventory.high_mass_kg
-                                - initial_mass
+                                sample_mass - initial_mass
                             ) / initial_mass
                             sample_energy_error = (
-                                sample_inventory.low_energy_j
-                                + sample_inventory.high_energy_j
+                                sample_energy
                                 - (
                                     target_refrigerant_energy
                                     + interval_refrigerant_energy_j
@@ -1451,8 +1913,295 @@ class SimulationEngine:
                         interval_refrigerant_energy_j += (
                             integration.refrigerant_energy_j
                         )
+                        interval_boundary_energy_throughput_j += (
+                            abs(integration.boundary_energy_j)
+                        )
                         previous_t = t
                         t = integration.reached_time_s
+
+                        if integration.topology_event_code is not None:
+                            raw_topology_state = _ContinuousState.from_array(values)
+                            topology_target_energy_j = (
+                                target_refrigerant_energy
+                                + interval_refrigerant_energy_j
+                            )
+                            (
+                                topology_pre_mass,
+                                topology_pre_energy,
+                                _,
+                                _,
+                            ) = self._combined_refrigerant_inventory(
+                                raw_topology_state,
+                                moving,
+                                run_config,
+                            )
+                            topology_pre_mass_error = (
+                                topology_pre_mass - initial_mass
+                            ) / initial_mass
+                            topology_pre_energy_error = (
+                                topology_pre_energy - topology_target_energy_j
+                            ) / max(abs(topology_target_energy_j), 1.0)
+                            bounded_topology_state = self._sanitize(
+                                raw_topology_state,
+                                run_config,
+                                high_pressure_ceiling_pa,
+                                moving,
+                                enforce_interstage_order=command.compressor_running,
+                            )
+                            projected_topology_state = self._sanitize(
+                                self._project_charge(
+                                    bounded_topology_state,
+                                    moving,
+                                    initial_mass,
+                                    run_config,
+                                    topology_target_energy_j,
+                                    state,
+                                    high_pressure_ceiling_pa,
+                                    enforce_interstage_order=(
+                                        command.compressor_running
+                                    ),
+                                ),
+                                run_config,
+                                high_pressure_ceiling_pa,
+                                moving,
+                                enforce_interstage_order=command.compressor_running,
+                            )
+                            (
+                                topology_post_mass,
+                                topology_post_energy,
+                                _,
+                                _,
+                            ) = self._combined_refrigerant_inventory(
+                                projected_topology_state,
+                                moving,
+                                run_config,
+                            )
+                            topology_post_mass_error = (
+                                topology_post_mass - initial_mass
+                            ) / initial_mass
+                            topology_post_energy_error = (
+                                topology_post_energy - topology_target_energy_j
+                            ) / max(abs(topology_target_energy_j), 1.0)
+                            if (
+                                abs(topology_post_mass_error) > 1.0e-8
+                                or abs(topology_post_energy_error) > 1.0e-8
+                            ):
+                                raise RuntimeError(
+                                    "two-stage pressure-order remap could not "
+                                    "conserve refrigerant mass and energy"
+                                )
+
+                            raw_coordinates = np.concatenate(
+                                (
+                                    raw_topology_state.moving_boundary().as_array(),
+                                    [
+                                        raw_topology_state.intermediate_pressure_pa,
+                                        raw_topology_state.intermediate_enthalpy_j_kg,
+                                    ],
+                                )
+                            )
+                            projected_coordinates = np.concatenate(
+                                (
+                                    projected_topology_state.moving_boundary().as_array(),
+                                    [
+                                        projected_topology_state.intermediate_pressure_pa,
+                                        projected_topology_state.intermediate_enthalpy_j_kg,
+                                    ],
+                                )
+                            )
+                            topology_correction_norm = float(
+                                np.linalg.norm(
+                                    (projected_coordinates - raw_coordinates)
+                                    / np.asarray(
+                                        [
+                                            1.0e6,
+                                            1.0e6,
+                                            1.0,
+                                            10.0,
+                                            1.0,
+                                            1.0,
+                                            10.0,
+                                            1.0e6,
+                                            1.0e5,
+                                        ],
+                                        dtype=float,
+                                    )
+                                )
+                            )
+                            if (
+                                abs(topology_pre_mass_error)
+                                > maximum_pre_projection_mass_error_fraction
+                            ):
+                                maximum_pre_projection_mass_error_fraction = abs(
+                                    topology_pre_mass_error
+                                )
+                                maximum_pre_projection_mass_error_time_s = t
+                            if (
+                                abs(topology_pre_energy_error)
+                                > maximum_pre_projection_energy_error_fraction
+                            ):
+                                maximum_pre_projection_energy_error_fraction = abs(
+                                    topology_pre_energy_error
+                                )
+                                maximum_pre_projection_energy_error_time_s = t
+                            if (
+                                topology_correction_norm
+                                > maximum_projection_correction_norm
+                            ):
+                                maximum_projection_correction_norm = (
+                                    topology_correction_norm
+                                )
+                                maximum_projection_correction_time_s = t
+                                maximum_projection_correction_source = (
+                                    "two_stage_pressure_order_event_projection"
+                                )
+                            zone_simplex_event = bool(
+                                integration.topology_event_code
+                                == "condenser_zone_simplex_boundary"
+                            )
+                            if zone_simplex_event:
+                                two_stage_zone_simplex_remap_count += 1
+                                maximum_zone_simplex_remap_mass_error_fraction = max(
+                                    maximum_zone_simplex_remap_mass_error_fraction,
+                                    abs(topology_post_mass_error),
+                                )
+                                maximum_zone_simplex_remap_energy_error_fraction = max(
+                                    maximum_zone_simplex_remap_energy_error_fraction,
+                                    abs(topology_post_energy_error),
+                                )
+                                direction = (
+                                    "condenser subcool-zone fraction approached "
+                                    "the disappearing-zone face"
+                                )
+                                remap_event_code = (
+                                    "two_stage_condenser_zone_simplex_remap"
+                                )
+                            else:
+                                two_stage_pressure_order_remap_count += 1
+                                maximum_pressure_order_remap_mass_error_fraction = max(
+                                    maximum_pressure_order_remap_mass_error_fraction,
+                                    abs(topology_post_mass_error),
+                                )
+                                maximum_pressure_order_remap_energy_error_fraction = max(
+                                    maximum_pressure_order_remap_energy_error_fraction,
+                                    abs(topology_post_energy_error),
+                                )
+                                direction = (
+                                    "p_i approached p_low"
+                                    if integration.topology_event_code
+                                    == "intermediate_low_pressure_order_boundary"
+                                    else "p_i approached p_high"
+                                )
+                                remap_event_code = "two_stage_pressure_order_remap"
+                            events.append(
+                                EventRecord(
+                                    t,
+                                    remap_event_code,
+                                    "info",
+                                    (
+                                        f"Two-stage topology root ({direction}) "
+                                        "interrupted the stiff solve before topology "
+                                        "crossing. The state was conservatively "
+                                        "remapped and integration resumed without a "
+                                        "controller resample. "
+                                        f"Remap residuals: mass={topology_post_mass_error:.3e}, "
+                                        f"energy={topology_post_energy_error:.3e}."
+                                    ),
+                                )
+                            )
+                            state = projected_topology_state
+                            pressure_order_left_event_face = (
+                                not command.compressor_running
+                                or (
+                                    state.low_pressure_pa + 1.0
+                                    < state.intermediate_pressure_pa
+                                    < state.high_pressure_pa - 1.0
+                                )
+                            )
+                            zone_simplex_left_event_face = (
+                                state.condenser_superheat_fraction
+                                + state.condenser_two_phase_fraction
+                                < 0.9998
+                            )
+                            if not (
+                                pressure_order_left_event_face
+                                and zone_simplex_left_event_face
+                            ):
+                                raise RuntimeError(
+                                    "two-stage topology remap did not leave the "
+                                    "terminal event face"
+                                )
+                            projection_reference = state
+                            values = state.as_array()
+                            if (
+                                not zone_simplex_event
+                                and command.compressor_running
+                            ):
+                                pressure_order_trip_physics = physics(
+                                    t,
+                                    state.as_array(),
+                                )
+                                model_limit_events_recorded.add(
+                                    "two_stage_pressure_order_trip"
+                                )
+                                warnings.append(
+                                    "two-stage running pressure order reached a "
+                                    "model boundary; the result is qualitative after "
+                                    "the immediate compressor trip"
+                                )
+                                compressor_state = CompressorRuntimeState(
+                                    False,
+                                    0.0,
+                                )
+                                command = replace(
+                                    command,
+                                    actuators=replace(
+                                        command.actuators,
+                                        compressor_request=False,
+                                        compressor_speed_target=0.0,
+                                    ),
+                                    compressor_running=False,
+                                    compressor_request_blocked=True,
+                                    compressor_lockout_remaining_s=(
+                                        run_config.controller.min_off_s
+                                    ),
+                                    alarms=tuple(
+                                        dict.fromkeys(
+                                            (
+                                                *command.alarms,
+                                                "two_stage_pressure_order_trip",
+                                            )
+                                        )
+                                    ),
+                                )
+                                events.append(
+                                    EventRecord(
+                                        t,
+                                        "two_stage_pressure_order_trip",
+                                        "trip",
+                                        (
+                                            "Running two-stage pressure order reached "
+                                            "a topology boundary. Both compressor stages "
+                                            "were stopped immediately and the minimum-off "
+                                            "lockout was started; this abnormal fallback "
+                                            "is not treated as normal pressure equalization. "
+                                            f"At the root: low/high-stage mass flow="
+                                            f"{pressure_order_trip_physics.low_stage_mass_flow_kg_s:.6g}/"
+                                            f"{pressure_order_trip_physics.high_stage_mass_flow_kg_s:.6g} kg/s, "
+                                            f"speed state="
+                                            f"{state.low_stage_compressor_speed_fraction:.4f}/"
+                                            f"{state.high_stage_compressor_speed_fraction:.4f}, "
+                                            f"speed target="
+                                            f"{pressure_order_trip_physics.low_stage_speed_target_fraction:.4f}/"
+                                            f"{pressure_order_trip_physics.high_stage_speed_target_fraction:.4f}."
+                                        ),
+                                    )
+                                )
+                            if t < previous_t - time_tolerance_s:
+                                raise RuntimeError(
+                                    "pressure-order event time moved backwards"
+                                )
+                            continue
 
                         if is_mid_interval_event_endpoint:
                             event_endpoint_state = self._sanitize(
@@ -1460,6 +2209,7 @@ class SimulationEngine:
                                 run_config,
                                 high_pressure_ceiling_pa,
                                 moving,
+                                enforce_interstage_order=command.compressor_running,
                             )
                             event_endpoint_physics = physics(
                                 t, event_endpoint_state.as_array()
@@ -1485,6 +2235,7 @@ class SimulationEngine:
                             run_config,
                             high_pressure_ceiling_pa,
                             moving,
+                            enforce_interstage_order=command.compressor_running,
                         )
                         monitor_condenser_approach(
                             t,
@@ -1557,22 +2308,36 @@ class SimulationEngine:
                         commit_control_sample(safety_sample, t)
                         last_control_sample_time_s = t
                         values = state.as_array()
+                        # A continuous protection root is a deliberate hybrid
+                        # state discontinuity.  Give its conservative remap one
+                        # control endpoint of grace, but keep recording the
+                        # correction diagnostics.  Persistent fixed-topology
+                        # drift remains subject to the hard gate thereafter.
+                        quality_gate_grace_control_endpoints = max(
+                            quality_gate_grace_control_endpoints,
+                            1,
+                        )
 
                         trip_physics = physics(t, values)
-                        trip_inventory = moving.inventory(state.moving_boundary())
+                        (
+                            trip_mass,
+                            trip_energy,
+                            _,
+                            _,
+                        ) = self._combined_refrigerant_inventory(
+                            state,
+                            moving,
+                            run_config,
+                        )
                         trip_target_energy_j = (
                             target_refrigerant_energy
                             + interval_refrigerant_energy_j
                         )
                         trip_mass_error = (
-                            trip_inventory.low_mass_kg
-                            + trip_inventory.high_mass_kg
-                            - initial_mass
+                            trip_mass - initial_mass
                         ) / initial_mass
                         trip_energy_error = (
-                            trip_inventory.low_energy_j
-                            + trip_inventory.high_energy_j
-                            - trip_target_energy_j
+                            trip_energy - trip_target_energy_j
                         ) / max(abs(trip_target_energy_j), 1.0)
                         rows.append(
                             self._row(
@@ -1602,15 +2367,45 @@ class SimulationEngine:
                     ):
                         record_scenario_event(values)
                 unprojected_state = _ContinuousState.from_array(values)
+                target_refrigerant_energy += interval_refrigerant_energy_j
+                cumulative_boundary_energy_j += interval_boundary_energy_j
+                cumulative_boundary_energy_throughput_j += (
+                    interval_boundary_energy_throughput_j
+                )
+                # Measure the integrator's conservation error before any
+                # state-bound or pressure-order remapping.  In two-stage
+                # equalization p_i can cross a pressure boundary by a few Pa
+                # within one control interval; counting the subsequent
+                # ``_sanitize`` relocation as ODE drift previously reported a
+                # false percent-scale pre-projection error.
+                (
+                    pre_projection_mass,
+                    pre_projection_energy,
+                    _,
+                    _,
+                ) = self._combined_refrigerant_inventory(
+                    unprojected_state,
+                    moving,
+                    run_config,
+                )
+                latest_pre_projection_mass_error_fraction = (
+                    pre_projection_mass - initial_mass
+                ) / initial_mass
+                latest_pre_projection_energy_error_fraction = (
+                    pre_projection_energy - target_refrigerant_energy
+                ) / max(abs(target_refrigerant_energy), 1.0)
                 state = self._sanitize(
                     unprojected_state,
                     run_config,
                     high_pressure_ceiling_pa,
                     moving,
+                    enforce_interstage_order=command.compressor_running,
                 )
+                # Suppress sub-centikelvin solver chatter at an exact model
+                # bound; larger excursions remain explicit diagnostic events.
                 if (
                     unprojected_state.evaporator_superheat_k
-                    > state.evaporator_superheat_k + 1.0e-7
+                    > state.evaporator_superheat_k + 1.0e-2
                 ):
                     record_model_state_limit(
                         "evaporator_superheat_model_limit",
@@ -1621,7 +2416,7 @@ class SimulationEngine:
                     )
                 if (
                     unprojected_state.condenser_subcool_k
-                    > state.condenser_subcool_k + 1.0e-7
+                    > state.condenser_subcool_k + 1.0e-2
                 ):
                     record_model_state_limit(
                         "condenser_subcool_model_limit",
@@ -1630,65 +2425,141 @@ class SimulationEngine:
                         state.condenser_subcool_k,
                         t,
                     )
-                target_refrigerant_energy += interval_refrigerant_energy_j
-                cumulative_boundary_energy_j += interval_boundary_energy_j
-                pre_projection_state = state
-                pre_projection_inventory = moving.inventory(
-                    pre_projection_state.moving_boundary()
+                projection_target_energy_j = (
+                    self._combined_refrigerant_inventory(
+                        state,
+                        moving,
+                        run_config,
+                    )[1]
+                    if (
+                        run_config.cycle.mode
+                        == RefrigerationCycleMode.TWO_STAGE_COMPRESSION
+                        and not command.compressor_running
+                    )
+                    else target_refrigerant_energy
                 )
-                latest_pre_projection_mass_error_fraction = (
-                    pre_projection_inventory.low_mass_kg
-                    + pre_projection_inventory.high_mass_kg
-                    - initial_mass
-                ) / initial_mass
-                latest_pre_projection_energy_error_fraction = (
-                    pre_projection_inventory.low_energy_j
-                    + pre_projection_inventory.high_energy_j
-                    - target_refrigerant_energy
-                ) / max(abs(target_refrigerant_energy), 1.0)
                 state = self._sanitize(
                     self._project_charge(
                         state,
                         moving,
                         initial_mass,
                         run_config,
-                        target_refrigerant_energy,
+                        projection_target_energy_j,
                         projection_reference,
                         high_pressure_ceiling_pa,
+                        enforce_interstage_order=command.compressor_running,
                     ),
                     run_config,
                     high_pressure_ceiling_pa,
                     moving,
+                    enforce_interstage_order=command.compressor_running,
                 )
+                unprojected_coordinates = (
+                    unprojected_state.moving_boundary().as_array()
+                )
+                projected_coordinates = state.moving_boundary().as_array()
                 correction_scale = np.asarray(
                     [1.0e6, 1.0e6, 1.0, 10.0, 1.0, 1.0, 10.0],
                     dtype=float,
                 )
+                if (
+                    run_config.cycle.mode
+                    == RefrigerationCycleMode.TWO_STAGE_COMPRESSION
+                ):
+                    unprojected_coordinates = np.concatenate(
+                        (
+                            unprojected_coordinates,
+                            [
+                                unprojected_state.intermediate_pressure_pa,
+                                unprojected_state.intermediate_enthalpy_j_kg,
+                            ],
+                        )
+                    )
+                    projected_coordinates = np.concatenate(
+                        (
+                            projected_coordinates,
+                            [
+                                state.intermediate_pressure_pa,
+                                state.intermediate_enthalpy_j_kg,
+                            ],
+                        )
+                    )
+                    correction_scale = np.concatenate(
+                        (correction_scale, [1.0e6, 1.0e5])
+                    )
                 latest_projection_correction_norm = float(
                     np.linalg.norm(
                         (
-                            state.moving_boundary().as_array()
-                            - pre_projection_state.moving_boundary().as_array()
+                            projected_coordinates
+                            - unprojected_coordinates
                         )
                         / correction_scale
                     )
                 )
-                maximum_pre_projection_mass_error_fraction = max(
-                    maximum_pre_projection_mass_error_fraction,
-                    abs(latest_pre_projection_mass_error_fraction),
-                )
-                maximum_pre_projection_energy_error_fraction = max(
-                    maximum_pre_projection_energy_error_fraction,
-                    abs(latest_pre_projection_energy_error_fraction),
-                )
-                maximum_projection_correction_norm = max(
-                    maximum_projection_correction_norm,
-                    latest_projection_correction_norm,
-                )
-                projected_inventory = moving.inventory(state.moving_boundary())
-                projected_mass = (
-                    projected_inventory.low_mass_kg + projected_inventory.high_mass_kg
-                )
+                if (
+                    abs(latest_pre_projection_mass_error_fraction)
+                    > maximum_pre_projection_mass_error_fraction
+                ):
+                    maximum_pre_projection_mass_error_fraction = abs(
+                        latest_pre_projection_mass_error_fraction
+                    )
+                    maximum_pre_projection_mass_error_time_s = t
+                if (
+                    abs(latest_pre_projection_energy_error_fraction)
+                    > maximum_pre_projection_energy_error_fraction
+                ):
+                    maximum_pre_projection_energy_error_fraction = abs(
+                        latest_pre_projection_energy_error_fraction
+                    )
+                    maximum_pre_projection_energy_error_time_s = t
+                if (
+                    latest_projection_correction_norm
+                    > maximum_projection_correction_norm
+                ):
+                    maximum_projection_correction_norm = (
+                        latest_projection_correction_norm
+                    )
+                    maximum_projection_correction_time_s = t
+                    maximum_projection_correction_source = (
+                        "control_endpoint_conservative_projection"
+                    )
+                quality_failures: list[str] = []
+                if quality_gate_grace_control_endpoints <= 0:
+                    if (
+                        not isfinite(latest_pre_projection_mass_error_fraction)
+                        or abs(latest_pre_projection_mass_error_fraction)
+                        > PRE_PROJECTION_MASS_LIMIT_FRACTION
+                    ):
+                        quality_failures.append(
+                            "pre-projection mass error "
+                            f"{latest_pre_projection_mass_error_fraction:.6g} "
+                            f"(limit {PRE_PROJECTION_MASS_LIMIT_FRACTION:.6g})"
+                        )
+                    if (
+                        not isfinite(latest_pre_projection_energy_error_fraction)
+                        or abs(latest_pre_projection_energy_error_fraction)
+                        > PRE_PROJECTION_ENERGY_LIMIT_FRACTION
+                    ):
+                        quality_failures.append(
+                            "pre-projection energy error "
+                            f"{latest_pre_projection_energy_error_fraction:.6g} "
+                            f"(limit {PRE_PROJECTION_ENERGY_LIMIT_FRACTION:.6g})"
+                        )
+                    if (
+                        not isfinite(latest_projection_correction_norm)
+                        or latest_projection_correction_norm
+                        > PROJECTION_CORRECTION_NORM_LIMIT
+                    ):
+                        quality_failures.append(
+                            "projection correction norm "
+                            f"{latest_projection_correction_norm:.6g} "
+                            f"(limit {PROJECTION_CORRECTION_NORM_LIMIT:.6g})"
+                        )
+                projected_mass = self._combined_refrigerant_inventory(
+                    state,
+                    moving,
+                    run_config,
+                )[0]
                 projected_error = (projected_mass - initial_mass) / initial_mass
                 if not isfinite(projected_error) or abs(projected_error) > 2.0e-4:
                     raise RuntimeError(
@@ -1749,6 +2620,7 @@ class SimulationEngine:
                     t + 1.0e-9 >= next_output
                     or t + 1.0e-9 >= duration
                     or force_control_endpoint_event_row
+                    or quality_failures
                 ):
                     observed = physics(t, state.as_array())
                     rows.append(
@@ -1770,6 +2642,13 @@ class SimulationEngine:
                     )
                     while next_output <= t + 1.0e-9:
                         next_output += run_config.solver.output_period_s
+                if quality_gate_grace_control_endpoints > 0:
+                    quality_gate_grace_control_endpoints -= 1
+                if quality_failures:
+                    raise _NumericalQualityGateFailure(
+                        t,
+                        tuple(quality_failures),
+                    )
         except _IntegrationFailure as exc:
             success = False
             function_evaluations += exc.function_evaluations
@@ -1778,6 +2657,26 @@ class SimulationEngine:
             t = exc.failure_time_s
             message = f"simulation stopped at {t:.12g} s: {exc}"
             events.append(EventRecord(t, "solver_failure", "error", message))
+        except _NumericalQualityGateFailure as exc:
+            success = False
+            t = exc.failure_time_s
+            message = f"simulation stopped at {t:.12g} s: {exc}"
+            warnings.append(
+                "数值质量门禁已停止积分；仅保留越限端点及此前部分轨迹，"
+                "不得据此发布完整工况 KPI。"
+            )
+            events.append(
+                EventRecord(
+                    t,
+                    "numerical_quality_gate_stop",
+                    "error",
+                    (
+                        "数值质量门禁停止："
+                        f"{'；'.join(exc.failures)}。"
+                        "已保存越限端点，完整工况 KPI 不可判定。"
+                    ),
+                )
+            )
         except (PropertyError, FloatingPointError, ValueError, RuntimeError) as exc:
             success = False
             message = f"simulation stopped: {exc}"
@@ -1789,16 +2688,19 @@ class SimulationEngine:
         frame = pd.DataFrame(rows)
         mass_drift = 0.0
         energy_residual = 0.0
+        boundary_energy = 0.0
+        stored_change = 0.0
         if not frame.empty:
             mass_drift = float(frame["mass_drift_fraction"].iloc[-1])
             if len(frame) > 1:
-                time_values = frame["time_s"].to_numpy(dtype=float)
                 boundary_energy = float(frame["cumulative_boundary_energy_j"].iloc[-1])
                 stored_change = float(
                     frame["stored_energy_j"].iloc[-1] - frame["stored_energy_j"].iloc[0]
                 )
-                energy_residual = (stored_change - boundary_energy) / max(
-                    abs(boundary_energy), abs(stored_change), 1.0
+                energy_residual = self._normalized_energy_residual(
+                    stored_change,
+                    boundary_energy,
+                    cumulative_boundary_energy_throughput_j,
                 )
         runtime = perf_counter() - started
         method_label = "+".join(dict.fromkeys(methods_used)) if methods_used else "none"
@@ -1832,6 +2734,52 @@ class SimulationEngine:
         )
         summary["maximum_projection_correction_norm"] = (
             maximum_projection_correction_norm
+        )
+        summary["maximum_pre_projection_mass_error_time_s"] = (
+            maximum_pre_projection_mass_error_time_s
+        )
+        summary["maximum_pre_projection_energy_error_time_s"] = (
+            maximum_pre_projection_energy_error_time_s
+        )
+        summary["maximum_projection_correction_time_s"] = (
+            maximum_projection_correction_time_s
+        )
+        summary["maximum_projection_correction_source"] = (
+            maximum_projection_correction_source
+        )
+        summary["two_stage_restart_remap_count"] = two_stage_restart_remap_count
+        summary["maximum_restart_remap_mass_error_fraction"] = (
+            maximum_restart_remap_mass_error_fraction
+        )
+        summary["maximum_restart_remap_energy_error_fraction"] = (
+            maximum_restart_remap_energy_error_fraction
+        )
+        summary["maximum_restart_remap_correction_norm"] = (
+            maximum_restart_remap_correction_norm
+        )
+        summary["two_stage_pressure_order_remap_count"] = (
+            two_stage_pressure_order_remap_count
+        )
+        summary["maximum_pressure_order_remap_mass_error_fraction"] = (
+            maximum_pressure_order_remap_mass_error_fraction
+        )
+        summary["maximum_pressure_order_remap_energy_error_fraction"] = (
+            maximum_pressure_order_remap_energy_error_fraction
+        )
+        summary["two_stage_zone_simplex_remap_count"] = (
+            two_stage_zone_simplex_remap_count
+        )
+        summary["maximum_zone_simplex_remap_mass_error_fraction"] = (
+            maximum_zone_simplex_remap_mass_error_fraction
+        )
+        summary["maximum_zone_simplex_remap_energy_error_fraction"] = (
+            maximum_zone_simplex_remap_energy_error_fraction
+        )
+        summary["signed_boundary_energy_j"] = boundary_energy
+        summary["stored_energy_change_j"] = stored_change
+        summary["energy_balance_residual_j"] = stored_change - boundary_energy
+        summary["resolved_boundary_energy_throughput_j"] = (
+            cumulative_boundary_energy_throughput_j
         )
         summary["initialization_derivative_scaled_inf_norm"] = (
             initialization_derivative_norm if "initialization_derivative_norm" in locals() else None
@@ -1975,7 +2923,7 @@ class SimulationEngine:
         coolant: CoolantPropertyBackend,
         refrigerant: CoolPropRefrigerantBackend,
         pump: PumpModel,
-        compressor: CompressorModel,
+        compressor: CompressorModel | TwoStageCompressorModel,
         eev: ValveModel,
         hot_gas: ValveModel,
         coolant_mass_kg: float,
@@ -1989,7 +2937,26 @@ class SimulationEngine:
                 "closed-loop running steady-state initialization requires SciPy"
             )
 
-        state_scales = np.asarray(
+        full_state_size = len(fields(_ContinuousState))
+        two_stage_steady = (
+            config.cycle.mode == RefrigerationCycleMode.TWO_STAGE_COMPRESSION
+        )
+        # The four tail states belong only to the finite-volume two-stage
+        # architecture.  Keeping them as free, zero-residual coordinates in a
+        # single-stage steady solve makes the least-squares Jacobian rank
+        # deficient and can exhaust ``max_nfev`` despite an otherwise valid
+        # equilibrium.  Optimize the legacy 19-state prefix for single-stage
+        # cycles and all states for the two-stage model.
+        # At a running two-stage equilibrium the four interstage tail states
+        # are not independent coordinates: p_i is the configured geometric
+        # pressure split, h_i is the intercooler outlet enthalpy, and the two
+        # stage speeds follow the density/displacement flow match.  Optimizing
+        # those coordinates independently lets the bounded least-squares solve
+        # settle on a false local minimum with unequal stage flows and a large
+        # high-side pressure derivative.  Reconstruct the tail analytically
+        # for each trial point and optimize the common 19-state plant prefix.
+        state_size = 19
+        full_state_scales = np.asarray(
             [
                 1.0,
                 1.0,
@@ -2010,11 +2977,16 @@ class SimulationEngine:
                 1.0,
                 max(config.controller.heater_max_w, 1.0),
                 1.0,
+                1.0e6,
+                1.0e5,
+                1.0,
+                1.0,
             ],
             dtype=float,
         )
+        state_scales = full_state_scales[:state_size]
         setpoint_k = config.tank.setpoint_k
-        ambient_k = config.ambient_temperature_k
+        condenser_sink_k = config.effective_condenser_sink_temperature_k
         minimum_speed = config.compressor.minimum_speed_fraction
         # ``least_squares`` requires every lower bound to be strictly below
         # its upper bound.  A fixed-speed compressor legitimately has
@@ -2052,9 +3024,9 @@ class SimulationEngine:
                 max(221.0, setpoint_k - 5.0),
                 max(181.0, setpoint_k - 80.0),
                 max(181.0, setpoint_k - 80.0),
-                max(201.0, ambient_k - 30.0),
-                max(201.0, ambient_k - 30.0),
-                max(201.0, ambient_k - 30.0),
+                max(201.0, condenser_sink_k - 30.0),
+                max(201.0, condenser_sink_k - 30.0),
+                max(201.0, condenser_sink_k - 30.0),
                 0.50 * config.pump.nominal_flow_m3_s,
                 minimum_low_pressure,
                 max(minimum_low_pressure * 1.20, 0.50 * initial_state.high_pressure_pa),
@@ -2071,18 +3043,22 @@ class SimulationEngine:
                 0.0,
                 0.0,
                 steady_speed_lower,
+                minimum_low_pressure,
+                max(initial_state.intermediate_enthalpy_j_kg - 2.0e5, 1.0e4),
+                steady_speed_lower,
+                steady_speed_lower,
             ],
             dtype=float,
-        )
+        )[:state_size]
         upper_physical = np.asarray(
             [
                 min(379.0, setpoint_k + 0.20),
                 min(449.0, setpoint_k + 40.0),
                 min(399.0, setpoint_k + 40.0),
                 min(399.0, setpoint_k + 40.0),
-                min(449.0, ambient_k + 120.0),
-                min(449.0, ambient_k + 120.0),
-                min(449.0, ambient_k + 120.0),
+                min(449.0, condenser_sink_k + 120.0),
+                min(449.0, condenser_sink_k + 120.0),
+                min(449.0, condenser_sink_k + 120.0),
                 1.50 * config.pump.nominal_flow_m3_s,
                 min(
                     maximum_high_pressure / 1.20,
@@ -2102,9 +3078,13 @@ class SimulationEngine:
                 1.0,
                 config.controller.heater_max_w,
                 1.0,
+                maximum_high_pressure,
+                initial_state.intermediate_enthalpy_j_kg + 2.0e5,
+                1.0,
+                1.0,
             ],
             dtype=float,
-        )
+        )[:state_size]
         if np.any(lower_physical >= upper_physical):
             raise ValueError(
                 "closed-loop running steady-state state bounds are infeasible"
@@ -2112,35 +3092,70 @@ class SimulationEngine:
         lower = np.concatenate((lower_physical / state_scales, [0.0]))
         upper = np.concatenate((upper_physical / state_scales, [1.0]))
         initial_vector = np.concatenate(
-            (initial_state.as_array() / state_scales, [0.20])
+            (initial_state.as_array()[:state_size] / state_scales, [0.20])
         )
         initial_vector = np.minimum(
             np.maximum(initial_vector, lower + 1.0e-8),
             upper - 1.0e-8,
         )
+        derivative_residual_size = (
+            full_state_size if two_stage_steady else state_size
+        )
         residual_size = (
-            43
+            derivative_residual_size + state_size + 5
             + int(independent_eev)
             + int(enforce_condenser_approach)
         )
+
+        def reconstruct_two_stage_equilibrium(
+            state: _ContinuousState,
+            targets: ActuatorTargets,
+        ) -> _ContinuousState:
+            if not two_stage_steady:
+                return state
+            if not isinstance(compressor, TwoStageCompressorModel):
+                raise TypeError("two-stage mode requires TwoStageCompressorModel")
+            stage = compressor.evaluate(
+                state.low_pressure_pa,
+                state.high_pressure_pa,
+                state.evaporator_superheat_k,
+                targets.compressor_speed_target,
+                refrigerant,
+            )
+            if stage.intermediate_pressure_pa is None or stage.intercooler_outlet is None:
+                raise ValueError("two-stage steady reconstruction is incomplete")
+            low_stage_speed = (
+                targets.compressor_speed_target
+                * config.cycle.two_stage.high_stage_displacement_ratio
+                * stage.intercooler_outlet.density_kg_m3
+                / max(stage.suction.density_kg_m3, 1.0e-12)
+            )
+            return replace(
+                state,
+                intermediate_pressure_pa=stage.intermediate_pressure_pa,
+                intermediate_enthalpy_j_kg=(
+                    stage.intercooler_outlet.enthalpy_j_kg
+                ),
+                low_stage_compressor_speed_fraction=min(
+                    max(low_stage_speed, 0.0),
+                    1.0,
+                ),
+                high_stage_compressor_speed_fraction=min(
+                    max(targets.compressor_speed_target, 0.0),
+                    1.0,
+                ),
+            )
 
         def residual(
             vector: np.ndarray,
             *,
             include_condenser_approach: bool = True,
         ) -> np.ndarray:
-            state = _ContinuousState.from_array(vector[:19] * state_scales)
-            pid_output = float(vector[19])
+            state_values = initial_state.as_array().copy()
+            state_values[:state_size] = vector[:state_size] * state_scales
+            state = _ContinuousState.from_array(state_values)
+            pid_output = float(vector[state_size])
             try:
-                bounded_state = self._sanitize(
-                    state,
-                    config,
-                    high_pressure_ceiling_pa,
-                    moving,
-                )
-                bound_gap = (
-                    state.as_array() - bounded_state.as_array()
-                ) / state_scales
                 error_k = state.tank_temperature_k - setpoint_k
                 targets = map_temperature_demand(
                     pid_output,
@@ -2150,6 +3165,17 @@ class SimulationEngine:
                 )
                 if independent_eev:
                     targets = replace(targets, eev_target=state.eev_opening)
+                state = reconstruct_two_stage_equilibrium(state, targets)
+                bounded_state = self._sanitize(
+                    state,
+                    config,
+                    high_pressure_ceiling_pa,
+                    moving,
+                )
+                bound_gap = (
+                    state.as_array()[:state_size]
+                    - bounded_state.as_array()[:state_size]
+                ) / state_scales
                 command = _RuntimeCommand(
                     targets,
                     True,
@@ -2187,10 +3213,12 @@ class SimulationEngine:
                     scenario_event_occurred=False,
                     high_pressure_ceiling_pa=high_pressure_ceiling_pa,
                 )
-                inventory = moving.inventory(state.moving_boundary())
                 mass_error = (
-                    inventory.low_mass_kg
-                    + inventory.high_mass_kg
+                    self._combined_refrigerant_inventory(
+                        state,
+                        moving,
+                        config,
+                    )[0]
                     - config.refrigerant.charge_kg
                 ) / config.refrigerant.charge_kg
                 pressure_order_error = max(
@@ -2218,7 +3246,7 @@ class SimulationEngine:
                     )
                 if enforce_condenser_approach and include_condenser_approach:
                     minimum_outlet_k = (
-                        config.ambient_temperature_k
+                        config.effective_condenser_sink_temperature_k
                         + config.refrigerant.minimum_condenser_outlet_approach_k
                     )
                     closed_loop_constraints.append(
@@ -2230,7 +3258,8 @@ class SimulationEngine:
                     )
                 values = np.concatenate(
                     (
-                        observed.derivative / state_scales,
+                        observed.derivative[:derivative_residual_size]
+                        / full_state_scales[:derivative_residual_size],
                         closed_loop_constraints,
                         5.0 * bound_gap,
                     )
@@ -2285,24 +3314,10 @@ class SimulationEngine:
             gtol=1.0e-11,
             max_nfev=400,
         )
-        solved_state = _ContinuousState.from_array(
-            solution.x[:19] * state_scales
-        )
-        solved_pid_output = float(solution.x[19])
-        final_residual = residual(solution.x)
-        derivative_norm = float(np.max(np.abs(final_residual[:19])))
-        dominant_derivative_index = int(
-            np.argmax(np.abs(final_residual[:19]))
-        )
-        dominant_derivative_name = fields(_ContinuousState)[
-            dominant_derivative_index
-        ].name
-        solved_inventory = moving.inventory(solved_state.moving_boundary())
-        mass_error_fraction = (
-            solved_inventory.low_mass_kg
-            + solved_inventory.high_mass_kg
-            - config.refrigerant.charge_kg
-        ) / config.refrigerant.charge_kg
+        solved_state_values = initial_state.as_array().copy()
+        solved_state_values[:state_size] = solution.x[:state_size] * state_scales
+        solved_state = _ContinuousState.from_array(solved_state_values)
+        solved_pid_output = float(solution.x[state_size])
         solved_targets = map_temperature_demand(
             solved_pid_output,
             solved_state.tank_temperature_k - setpoint_k,
@@ -2314,6 +3329,28 @@ class SimulationEngine:
                 solved_targets,
                 eev_target=solved_state.eev_opening,
             )
+        solved_state = reconstruct_two_stage_equilibrium(
+            solved_state,
+            solved_targets,
+        )
+        final_residual = residual(solution.x)
+        derivative_norm = float(
+            np.max(np.abs(final_residual[:derivative_residual_size]))
+        )
+        dominant_derivative_index = int(
+            np.argmax(np.abs(final_residual[:derivative_residual_size]))
+        )
+        dominant_derivative_name = fields(_ContinuousState)[
+            dominant_derivative_index
+        ].name
+        mass_error_fraction = (
+            self._combined_refrigerant_inventory(
+                solved_state,
+                moving,
+                config,
+            )[0]
+            - config.refrigerant.charge_kg
+        ) / config.refrigerant.charge_kg
         solved_observed = self._physics(
             0.0,
             solved_state.as_array(),
@@ -2333,13 +3370,12 @@ class SimulationEngine:
             high_pressure_ceiling_pa=high_pressure_ceiling_pa,
         )
         condenser_approach_error_k = (
-            config.ambient_temperature_k
+            config.effective_condenser_sink_temperature_k
             + config.refrigerant.minimum_condenser_outlet_approach_k
             - solved_observed.condenser_outlet_state.temperature_k
         )
         if (
-            not solution.success
-            or not np.all(np.isfinite(solution.x))
+            not np.all(np.isfinite(solution.x))
             or derivative_norm > 2.0e-2
             or abs(mass_error_fraction) > 2.0e-4
             or abs(solved_state.tank_temperature_k - setpoint_k) > 2.0e-2
@@ -2355,7 +3391,7 @@ class SimulationEngine:
                 enforce_condenser_approach
                 and condenser_approach_error_k > 5.0e-2
             )
-            or float(np.max(np.abs(final_residual[-19:]))) > 2.0e-5
+            or float(np.max(np.abs(final_residual[-state_size:]))) > 2.0e-5
         ):
             raise ValueError(
                 "closed-loop running steady-state initialization did not converge: "
@@ -2371,7 +3407,7 @@ class SimulationEngine:
                 f"{solved_observed.load_to_coolant_heat_w:.1f}/"
                 f"{solved_observed.coolant_to_evaporator_heat_w:.1f}/"
                 f"{solved_observed.evaporator_heat_w:.1f} W, "
-                f"bound gap={float(np.max(np.abs(final_residual[-19:]))):.3e}, "
+                f"bound gap={float(np.max(np.abs(final_residual[-state_size:]))):.3e}, "
                 f"condenser approach error={condenser_approach_error_k:.3e} K, "
                 f"solver_success={solution.success}, nfev={solution.nfev}"
             )
@@ -2381,6 +3417,7 @@ class SimulationEngine:
             scaled_derivative_inf_norm=derivative_norm,
             mass_error_fraction=mass_error_fraction,
             function_evaluations=warm_start_nfev + int(solution.nfev),
+            optimizer_converged=bool(solution.success),
         )
 
     @staticmethod
@@ -2444,14 +3481,49 @@ class SimulationEngine:
             if running
             else 5.0
         )
+        intermediate_pressure_pa = sqrt(
+            refrigerant_state.low_pressure_pa * refrigerant_state.high_pressure_pa
+        ) * config.cycle.two_stage.intermediate_pressure_ratio
+        intermediate_pressure_pa = min(
+            max(
+                intermediate_pressure_pa,
+                refrigerant_state.low_pressure_pa * 1.0001,
+            ),
+            refrigerant_state.high_pressure_pa / 1.0001,
+        )
+        intermediate_dew_k = moving.properties.saturation_temperature(
+            intermediate_pressure_pa,
+            1.0,
+        )
+        intermediate_thermo = moving.properties.state_pt(
+            intermediate_pressure_pa,
+            intermediate_dew_k + config.cycle.two_stage.intercooler_approach_k,
+        )
+        initial_speed_fraction = (
+            config.compressor.minimum_speed_fraction
+            + (1.0 - config.compressor.minimum_speed_fraction)
+            * max(initial_pid_output, 0.0)
+            if running
+            else 0.0
+        )
         state = _ContinuousState(
             tank_temperature_k=tank_temperature_k,
             load_temperature_k=load_temperature_k,
             evaporator_wall_two_phase_k=evaporator_wall_k,
             evaporator_wall_superheat_k=evaporator_wall_k + (1.0 if running else 2.0),
-            condenser_wall_superheat_k=config.ambient_temperature_k + condenser_wall_rise_k + 2.0,
-            condenser_wall_two_phase_k=config.ambient_temperature_k + condenser_wall_rise_k,
-            condenser_wall_subcool_k=config.ambient_temperature_k + 0.7 * condenser_wall_rise_k,
+            condenser_wall_superheat_k=(
+                config.effective_condenser_sink_temperature_k
+                + condenser_wall_rise_k
+                + 2.0
+            ),
+            condenser_wall_two_phase_k=(
+                config.effective_condenser_sink_temperature_k
+                + condenser_wall_rise_k
+            ),
+            condenser_wall_subcool_k=(
+                config.effective_condenser_sink_temperature_k
+                + 0.7 * condenser_wall_rise_k
+            ),
             flow_m3_s=config.pump.nominal_flow_m3_s,
             low_pressure_pa=refrigerant_state.low_pressure_pa,
             high_pressure_pa=refrigerant_state.high_pressure_pa,
@@ -2476,19 +3548,34 @@ class SimulationEngine:
             hot_gas_opening=0.0,
             heater_output_w=0.0,
             compressor_speed_fraction=(
-                config.compressor.minimum_speed_fraction
-                + (1.0 - config.compressor.minimum_speed_fraction)
-                * max(initial_pid_output, 0.0)
-                if running
-                else 0.0
+                initial_speed_fraction
             ),
+            intermediate_pressure_pa=intermediate_pressure_pa,
+            intermediate_enthalpy_j_kg=intermediate_thermo.enthalpy_j_kg,
+            low_stage_compressor_speed_fraction=initial_speed_fraction,
+            high_stage_compressor_speed_fraction=initial_speed_fraction,
         )
-        return SimulationEngine._sanitize(
+        state = SimulationEngine._sanitize(
             state,
             config,
             high_pressure_ceiling_pa,
             moving,
         )
+        if config.cycle.mode == RefrigerationCycleMode.TWO_STAGE_COMPRESSION:
+            state = SimulationEngine._project_charge(
+                state,
+                moving,
+                config.refrigerant.charge_kg,
+                config,
+                high_pressure_ceiling_pa=high_pressure_ceiling_pa,
+            )
+            state = SimulationEngine._sanitize(
+                state,
+                config,
+                high_pressure_ceiling_pa,
+                moving,
+            )
+        return state
 
     @staticmethod
     def _matched_initial_refrigerant_state(
@@ -2696,7 +3783,7 @@ class SimulationEngine:
             try:
                 target_saturation_k = min(
                     config.tank.initial_temperature_k,
-                    config.ambient_temperature_k,
+                    config.effective_condenser_sink_temperature_k,
                 )
                 warm_low_pressure = low_pressure_min
                 warm_high_pressure = high_pressure_max / equalized_pressure_ratio
@@ -2838,7 +3925,7 @@ class SimulationEngine:
         coolant: CoolantPropertyBackend,
         refrigerant: CoolPropRefrigerantBackend,
         pump: PumpModel,
-        compressor: CompressorModel,
+        compressor: CompressorModel | TwoStageCompressorModel,
         eev: ValveModel,
         hot_gas: ValveModel,
         coolant_mass_kg: float,
@@ -2850,6 +3937,7 @@ class SimulationEngine:
             config,
             high_pressure_ceiling_pa,
             moving,
+            enforce_interstage_order=command.compressor_running,
         )
         coolant_state = coolant.state_tp(
             state.tank_temperature_k,
@@ -2958,7 +4046,151 @@ class SimulationEngine:
         speed_derivative = (
             speed_target - state.compressor_speed_fraction
         ) / config.compressor.speed_ramp_s
-        if command.compressor_running and state.compressor_speed_fraction > 1.0e-4:
+        two_stage_active = (
+            config.cycle.mode == RefrigerationCycleMode.TWO_STAGE_COMPRESSION
+        )
+        intermediate_model = (
+            IntermediateInventoryModel(config, refrigerant)
+            if two_stage_active
+            else None
+        )
+        intermediate_inventory = (
+            intermediate_model.inventory(
+                state.intermediate_pressure_pa,
+                state.intermediate_enthalpy_j_kg,
+            )
+            if intermediate_model is not None
+            else None
+        )
+        intermediate_reference_pressure = sqrt(
+            state.low_pressure_pa * state.high_pressure_pa
+        ) * config.cycle.two_stage.intermediate_pressure_ratio
+        intermediate_reference_pressure = min(
+            max(intermediate_reference_pressure, state.low_pressure_pa * 1.0001),
+            state.high_pressure_pa / 1.0001,
+        )
+        pressure_trim = 0.0
+        if two_stage_active:
+            pressure_span = max(
+                state.high_pressure_pa - state.low_pressure_pa,
+                1.0,
+            )
+            pressure_trim = (
+                config.cycle.two_stage.intermediate_pressure_control_gain
+                * (
+                    state.intermediate_pressure_pa
+                    - intermediate_reference_pressure
+                )
+                / pressure_span
+            )
+        # Match the two swept-volume mass capacities at the *current* suction
+        # densities.  A pressure-ratio-only ramp used here previously drove
+        # the low-stage speed ratio toward one even though the high stage has
+        # a different displacement and a denser suction state.  During a warm
+        # equalized start that overfilled the finite interstage receiver until
+        # ``p_i`` hit ``p_high``.  Sanitizing that hidden out-of-order state at
+        # the control endpoint then created a finite inventory jump.  The
+        # density/displacement feed-forward is the direct consequence of
+        # ``m_dot = V_disp * n * eta_v * rho_suction``; the pressure trim below
+        # only has to reject transient mismatch and modelling error.
+        low_stage_suction = refrigerant.state_pt(
+            state.low_pressure_pa,
+            low_sat_k + max(state.evaporator_superheat_k, 0.1),
+        )
+        low_stage_feedforward = (
+            config.cycle.two_stage.high_stage_displacement_ratio
+            * intermediate_inventory.thermo.density_kg_m3
+            / max(low_stage_suction.density_kg_m3, 1.0e-12)
+            if two_stage_active and intermediate_inventory is not None
+            else 1.0
+        )
+        low_stage_feedforward = min(max(low_stage_feedforward, 0.05), 3.0)
+        # Startup sequencing: establish a finite high-side/interstage lift
+        # before admitting appreciable low-stage flow.  The continuous gate
+        # reaches one shortly before the geometric-mean pressure is reached,
+        # giving the low-stage speed state time to catch up without a hard
+        # discrete jump.  This represents an unloader/independent-drive
+        # interlock; it is intentionally based on pressure hierarchy rather
+        # than elapsed wall-clock time.
+        high_to_intermediate_lift = max(
+            state.high_pressure_pa - state.intermediate_pressure_pa,
+            0.0,
+        )
+        reference_high_to_intermediate_lift = max(
+            state.high_pressure_pa - intermediate_reference_pressure,
+            1.0,
+        )
+        low_stage_startup_gate = min(
+            max(
+                high_to_intermediate_lift
+                / (0.65 * reference_high_to_intermediate_lift),
+                0.0,
+            ),
+            1.0,
+        )
+        low_stage_speed_target = (
+            min(
+                max(
+                    speed_target
+                    * low_stage_feedforward
+                    * low_stage_startup_gate
+                    - pressure_trim,
+                    0.0,
+                ),
+                1.0,
+            )
+            if two_stage_active and command.compressor_running
+            else (0.0 if two_stage_active else speed_target)
+        )
+        high_stage_speed_target = (
+            min(max(speed_target + pressure_trim, 0.0), 1.0)
+            if two_stage_active and command.compressor_running
+            else (0.0 if two_stage_active else speed_target)
+        )
+        low_stage_speed_derivative = (
+            (
+                low_stage_speed_target
+                - state.low_stage_compressor_speed_fraction
+            )
+            / config.cycle.two_stage.low_stage_speed_ramp_s
+            if two_stage_active
+            else 0.0
+        )
+        high_stage_speed_derivative = (
+            (
+                high_stage_speed_target
+                - state.high_stage_compressor_speed_fraction
+            )
+            / config.cycle.two_stage.high_stage_speed_ramp_s
+            if two_stage_active
+            else 0.0
+        )
+        compressor_path_active = bool(
+            command.compressor_running
+            and (
+                max(
+                    state.low_stage_compressor_speed_fraction,
+                    state.high_stage_compressor_speed_fraction,
+                )
+                if two_stage_active
+                else state.compressor_speed_fraction
+            )
+            > 1.0e-4
+        )
+        if compressor_path_active and two_stage_active:
+            if not isinstance(compressor, TwoStageCompressorModel):
+                raise TypeError("two-stage mode requires TwoStageCompressorModel")
+            compressor_result = compressor.evaluate_dynamic(
+                state.low_pressure_pa,
+                state.intermediate_pressure_pa,
+                state.intermediate_enthalpy_j_kg,
+                state.high_pressure_pa,
+                state.evaporator_superheat_k,
+                state.low_stage_compressor_speed_fraction,
+                state.high_stage_compressor_speed_fraction,
+                refrigerant,
+            )
+        elif compressor_path_active:
             compressor_result = compressor.evaluate(
                 state.low_pressure_pa,
                 state.high_pressure_pa,
@@ -2983,11 +4215,23 @@ class SimulationEngine:
                 state.high_pressure_pa,
                 1.0,
             )
-            compressor_result = type("OffCompressor", (), {})()
-            compressor_result.mass_flow_kg_s = 0.0
-            compressor_result.power_w = 0.0
-            compressor_result.suction = suction
-            compressor_result.discharge = stopped_high_side_vapor
+            compressor_result = CompressorResult(
+                mass_flow_kg_s=0.0,
+                power_w=0.0,
+                suction=suction,
+                discharge=stopped_high_side_vapor,
+                intermediate_pressure_pa=(
+                    state.intermediate_pressure_pa if two_stage_active else None
+                ),
+                intercooler_outlet=(
+                    intermediate_inventory.thermo
+                    if intermediate_inventory is not None
+                    else None
+                ),
+                low_stage_mass_flow_kg_s=0.0 if two_stage_active else None,
+                high_stage_mass_flow_kg_s=0.0 if two_stage_active else None,
+                refrigerant_compression_power_w=0.0,
+            )
 
         valve_flow = eev.mass_flow(high_liquid, state.low_pressure_pa, state.eev_opening)
         hot_gas_flow = hot_gas.mass_flow(
@@ -2996,12 +4240,50 @@ class SimulationEngine:
             state.hot_gas_opening,
         )
         equalization_flow = 0.0
+        high_to_intermediate_equalization_flow = 0.0
+        intermediate_to_low_equalization_flow = 0.0
+        high_to_intermediate_energy_flow = 0.0
+        intermediate_to_low_energy_flow = 0.0
         if not command.compressor_running:
-            equalization_flow = min(
-                config.refrigerant.equalization_conductance_kg_s_pa
-                * max(state.high_pressure_pa - state.low_pressure_pa, 0.0),
-                0.05,
-            )
+            if two_stage_active and intermediate_inventory is not None:
+                high_to_intermediate_equalization_flow = min(
+                    max(
+                        config.cycle.two_stage.high_to_intermediate_equalization_conductance_kg_s_pa
+                        * (state.high_pressure_pa - state.intermediate_pressure_pa),
+                        -0.05,
+                    ),
+                    0.05,
+                )
+                intermediate_to_low_equalization_flow = min(
+                    max(
+                        config.cycle.two_stage.intermediate_to_low_equalization_conductance_kg_s_pa
+                        * (state.intermediate_pressure_pa - state.low_pressure_pa),
+                        -0.05,
+                    ),
+                    0.05,
+                )
+                high_to_intermediate_energy_flow = (
+                    high_to_intermediate_equalization_flow
+                    * (
+                        stopped_high_side_vapor.enthalpy_j_kg
+                        if high_to_intermediate_equalization_flow >= 0.0
+                        else intermediate_inventory.thermo.enthalpy_j_kg
+                    )
+                )
+                intermediate_to_low_energy_flow = (
+                    intermediate_to_low_equalization_flow
+                    * (
+                        intermediate_inventory.thermo.enthalpy_j_kg
+                        if intermediate_to_low_equalization_flow >= 0.0
+                        else compressor_result.suction.enthalpy_j_kg
+                    )
+                )
+            else:
+                equalization_flow = min(
+                    config.refrigerant.equalization_conductance_kg_s_pa
+                    * max(state.high_pressure_pa - state.low_pressure_pa, 0.0),
+                    0.05,
+                )
         bypass_flow = hot_gas_flow + equalization_flow
         bypass_enthalpy = (
             (
@@ -3012,7 +4294,17 @@ class SimulationEngine:
             if bypass_flow > 0.0
             else high_liquid.enthalpy_j_kg
         )
-        cycle_evaporator_heat = compressor_result.mass_flow_kg_s * max(
+        low_stage_mass_flow = float(
+            compressor_result.low_stage_mass_flow_kg_s
+            if compressor_result.low_stage_mass_flow_kg_s is not None
+            else compressor_result.mass_flow_kg_s
+        )
+        high_stage_mass_flow = float(
+            compressor_result.high_stage_mass_flow_kg_s
+            if compressor_result.high_stage_mass_flow_kg_s is not None
+            else compressor_result.mass_flow_kg_s
+        )
+        cycle_evaporator_heat = low_stage_mass_flow * max(
             compressor_result.suction.enthalpy_j_kg - high_liquid.enthalpy_j_kg,
             0.0,
         )
@@ -3056,7 +4348,7 @@ class SimulationEngine:
             ** config.condenser.flow_exponent
         )
         wall_to_air = 1.35 * condenser_external_scale * zone_uas * condenser_fractions * (
-            wall_temperatures - config.ambient_temperature_k
+            wall_temperatures - config.effective_condenser_sink_temperature_k
         )
         condenser_zone_capacities = np.full(
             3,
@@ -3081,13 +4373,18 @@ class SimulationEngine:
             condenser_two_phase_fraction=0.62,
         )
         inventory_flows = InventoryFlows(
-            compressor_kg_s=compressor_result.mass_flow_kg_s,
+            compressor_kg_s=low_stage_mass_flow,
             compressor_in_h_j_kg=compressor_result.suction.enthalpy_j_kg,
             compressor_out_h_j_kg=compressor_result.discharge.enthalpy_j_kg,
             valve_kg_s=valve_flow,
             valve_h_j_kg=high_liquid.enthalpy_j_kg,
             hot_gas_kg_s=bypass_flow,
             hot_gas_h_j_kg=bypass_enthalpy,
+            high_stage_compressor_kg_s=high_stage_mass_flow,
+            intermediate_to_low_kg_s=intermediate_to_low_equalization_flow,
+            intermediate_to_low_energy_w=intermediate_to_low_energy_flow,
+            high_to_intermediate_kg_s=high_to_intermediate_equalization_flow,
+            high_to_intermediate_energy_w=high_to_intermediate_energy_flow,
         )
         moving_evaluation = moving.evaluate(
             state.moving_boundary(),
@@ -3098,6 +4395,43 @@ class SimulationEngine:
         )
         moving_derivative = moving_evaluation.derivative
         residuals = moving_evaluation.residuals
+        intermediate_pressure_derivative = 0.0
+        intermediate_enthalpy_derivative = 0.0
+        intermediate_mass_residual = 0.0
+        intermediate_energy_residual = 0.0
+        if intermediate_model is not None and intermediate_inventory is not None:
+            intermediate_mass_rate = (
+                low_stage_mass_flow
+                + high_to_intermediate_equalization_flow
+                - high_stage_mass_flow
+                - intermediate_to_low_equalization_flow
+            )
+            intermediate_energy_rate = (
+                low_stage_mass_flow
+                * (
+                    compressor_result.low_stage_discharge.enthalpy_j_kg
+                    if compressor_result.low_stage_discharge is not None
+                    else compressor_result.suction.enthalpy_j_kg
+                )
+                + high_to_intermediate_energy_flow
+                - high_stage_mass_flow * intermediate_inventory.thermo.enthalpy_j_kg
+                - intermediate_to_low_energy_flow
+                - compressor_result.intercooler_heat_w
+            )
+            intermediate_derivative = intermediate_model.derivative(
+                state.intermediate_pressure_pa,
+                state.intermediate_enthalpy_j_kg,
+                intermediate_mass_rate,
+                intermediate_energy_rate,
+            )
+            intermediate_pressure_derivative = (
+                intermediate_derivative.pressure_pa_s
+            )
+            intermediate_enthalpy_derivative = (
+                intermediate_derivative.enthalpy_j_kg_s
+            )
+            intermediate_mass_residual = intermediate_derivative.mass_residual_kg_s
+            intermediate_energy_residual = intermediate_derivative.energy_residual_w
 
         ambient_tank_heat = config.tank.active_ambient_ua_w_k * (
             config.ambient_temperature_k - state.tank_temperature_k
@@ -3144,17 +4478,37 @@ class SimulationEngine:
             hot_gas_derivative,
             heater_derivative,
             speed_derivative,
+            intermediate_pressure_derivative,
+            intermediate_enthalpy_derivative,
+            low_stage_speed_derivative,
+            high_stage_speed_derivative,
         ).as_array()
         inventory = moving_evaluation.inventory
+        intermediate_mass = (
+            intermediate_inventory.mass_kg
+            if intermediate_inventory is not None
+            else 0.0
+        )
+        intermediate_energy = (
+            intermediate_inventory.energy_j
+            if intermediate_inventory is not None
+            else 0.0
+        )
+        gross_refrigerant_compression_power = float(
+            compressor_result.refrigerant_compression_power_w
+            if compressor_result.refrigerant_compression_power_w is not None
+            else compressor_result.mass_flow_kg_s
+            * (
+                compressor_result.discharge.enthalpy_j_kg
+                - compressor_result.suction.enthalpy_j_kg
+            )
+        )
         return _Physics(
             derivative=derivative,
             compressor_power_w=float(compressor_result.power_w),
             compressor_refrigerant_power_w=(
-                compressor_result.mass_flow_kg_s
-                * (
-                    compressor_result.discharge.enthalpy_j_kg
-                    - compressor_result.suction.enthalpy_j_kg
-                )
+                gross_refrigerant_compression_power
+                - compressor_result.intercooler_heat_w
             ),
             load_power_w=load_power,
             load_to_coolant_heat_w=load_to_coolant,
@@ -3163,28 +4517,63 @@ class SimulationEngine:
             condenser_refrigerant_heat_w=condenser_refrigerant_heat,
             condenser_air_heat_w=condenser_air_heat,
             ambient_tank_heat_w=ambient_tank_heat,
-            refrigerant_mass_kg=inventory.low_mass_kg + inventory.high_mass_kg,
-            refrigerant_energy_j=inventory.low_energy_j + inventory.high_energy_j,
+            refrigerant_mass_kg=(
+                inventory.low_mass_kg + inventory.high_mass_kg + intermediate_mass
+            ),
+            refrigerant_energy_j=(
+                inventory.low_energy_j + inventory.high_energy_j + intermediate_energy
+            ),
             coolant_density_kg_m3=density,
             coolant_cp_j_kg_k=cp,
             coolant_enthalpy_j_kg=coolant_state.enthalpy_j_kg,
             mass_balance_residual_kg_s=max(
-                abs(residuals.low_mass_kg_s), abs(residuals.high_mass_kg_s)
+                abs(residuals.low_mass_kg_s),
+                abs(residuals.high_mass_kg_s),
+                abs(intermediate_mass_residual),
             ),
             energy_balance_residual_w=max(
-                abs(residuals.low_energy_w), abs(residuals.high_energy_w)
+                abs(residuals.low_energy_w),
+                abs(residuals.high_energy_w),
+                abs(intermediate_energy_residual),
             ),
             compressor_suction_state=compressor_result.suction,
             compressor_discharge_state=compressor_result.discharge,
             condenser_outlet_state=high_liquid,
             compressor_refrigerant_mass_flow_kg_s=float(
-                compressor_result.mass_flow_kg_s
+                low_stage_mass_flow
             ),
             eev_refrigerant_mass_flow_kg_s=float(valve_flow),
             hot_gas_bypass_mass_flow_kg_s=float(hot_gas_flow),
-            pressure_equalization_mass_flow_kg_s=float(equalization_flow),
+            pressure_equalization_mass_flow_kg_s=float(
+                equalization_flow + intermediate_to_low_equalization_flow
+            ),
             evaporating_saturation_temperature_k=float(low_sat_k),
             condensing_saturation_temperature_k=float(high_sat_k),
+            cycle_mode=config.cycle.mode.value,
+            intermediate_pressure_pa=float(
+                state.intermediate_pressure_pa
+                if two_stage_active
+                else float("nan")
+            ),
+            low_stage_discharge_state=compressor_result.low_stage_discharge,
+            intercooler_outlet_state=compressor_result.intercooler_outlet,
+            low_stage_power_w=float(compressor_result.low_stage_power_w),
+            high_stage_power_w=float(compressor_result.high_stage_power_w),
+            intercooler_heat_w=float(compressor_result.intercooler_heat_w),
+            low_stage_mass_flow_kg_s=low_stage_mass_flow,
+            high_stage_mass_flow_kg_s=high_stage_mass_flow,
+            intermediate_refrigerant_mass_kg=intermediate_mass,
+            intermediate_refrigerant_energy_j=intermediate_energy,
+            intermediate_mass_balance_residual_kg_s=intermediate_mass_residual,
+            intermediate_energy_balance_residual_w=intermediate_energy_residual,
+            high_to_intermediate_equalization_mass_flow_kg_s=(
+                high_to_intermediate_equalization_flow
+            ),
+            intermediate_to_low_equalization_mass_flow_kg_s=(
+                intermediate_to_low_equalization_flow
+            ),
+            low_stage_speed_target_fraction=low_stage_speed_target,
+            high_stage_speed_target_fraction=high_stage_speed_target,
         )
 
     @staticmethod
@@ -3241,15 +4630,44 @@ class SimulationEngine:
         requested_output_times: list[float] | tuple[float, ...] = (),
         *,
         detect_safety_events: bool = False,
+        detect_pressure_order_events: bool = False,
+        detect_zone_topology_events: bool = False,
     ) -> _IntegrationOutcome:
         last_rhs_time_s = start
+        full_state_size = len(fields(_ContinuousState))
+        active_state_size = (
+            full_state_size
+            if config.cycle.mode == RefrigerationCycleMode.TWO_STAGE_COMPRESSION
+            else 19
+        )
+        initial_values = np.asarray(initial, dtype=float)
+        if initial_values.shape != (full_state_size,):
+            raise ValueError(
+                f"continuous state has shape {initial_values.shape}; "
+                f"expected {(full_state_size,)}"
+            )
+        fixed_inactive_tail = initial_values[active_state_size:].copy()
+
+        def expand_active(values: np.ndarray) -> np.ndarray:
+            active = np.asarray(values, dtype=float)
+            if active.shape != (active_state_size,):
+                raise FloatingPointError(
+                    f"active continuous state has shape {active.shape}; "
+                    f"expected {(active_state_size,)}"
+                )
+            if active_state_size == full_state_size:
+                return active.copy()
+            return np.concatenate((active, fixed_inactive_tail))
 
         def rhs(time_s: float, augmented: np.ndarray) -> np.ndarray:
             nonlocal last_rhs_time_s
             last_rhs_time_s = float(time_s)
-            values = augmented[:-2]
+            values = expand_active(augmented[:-2])
             observed = physics(time_s, values)
-            derivative = observed.derivative
+            derivative = np.asarray(
+                observed.derivative[:active_state_size],
+                dtype=float,
+            )
             if not np.all(np.isfinite(derivative)):
                 raise FloatingPointError("non-finite state derivative")
             continuous_state = _ContinuousState.from_array(values)
@@ -3267,14 +4685,13 @@ class SimulationEngine:
                 (derivative, [boundary_power, refrigerant_boundary_power])
             )
 
-        augmented_initial = np.concatenate((initial, [0.0, 0.0]))
-
-        solver_events: tuple[Callable[[float, np.ndarray], float], ...] = ()
-        safety_event_codes = (
-            "high_pressure_trip",
-            "low_pressure_trip",
-            "freeze_trip",
+        augmented_initial = np.concatenate(
+            (initial_values[:active_state_size], [0.0, 0.0])
         )
+
+        configured_events: list[Callable[[float, np.ndarray], float]] = []
+        configured_event_codes: list[str] = []
+        configured_event_kinds: list[str] = []
         if detect_safety_events:
             high_pressure_index = 9
             low_pressure_index = 8
@@ -3312,11 +4729,81 @@ class SimulationEngine:
             ):
                 setattr(event, "terminal", True)
                 setattr(event, "direction", direction)
-            solver_events = (
-                high_pressure_event,
-                low_pressure_event,
-                freeze_event,
+            configured_events.extend(
+                (high_pressure_event, low_pressure_event, freeze_event)
             )
+            configured_event_codes.extend(
+                ("high_pressure_trip", "low_pressure_trip", "freeze_trip")
+            )
+            configured_event_kinds.extend(("safety", "safety", "safety"))
+
+        if detect_pressure_order_events:
+            low_pressure_index = 8
+            high_pressure_index = 9
+            intermediate_pressure_index = 19
+            root_margin_pa = 1.0
+
+            def intermediate_low_order_event(
+                _time_s: float,
+                augmented: np.ndarray,
+            ) -> float:
+                return float(
+                    augmented[intermediate_pressure_index]
+                    - augmented[low_pressure_index]
+                    - root_margin_pa
+                )
+
+            def intermediate_high_order_event(
+                _time_s: float,
+                augmented: np.ndarray,
+            ) -> float:
+                return float(
+                    augmented[high_pressure_index]
+                    - augmented[intermediate_pressure_index]
+                    - root_margin_pa
+                )
+
+            for event in (
+                intermediate_low_order_event,
+                intermediate_high_order_event,
+            ):
+                setattr(event, "terminal", True)
+                setattr(event, "direction", -1.0)
+            configured_events.extend(
+                (
+                    intermediate_low_order_event,
+                    intermediate_high_order_event,
+                )
+            )
+            configured_event_codes.extend(
+                (
+                    "intermediate_low_pressure_order_boundary",
+                    "intermediate_high_pressure_order_boundary",
+                )
+            )
+            configured_event_kinds.extend(("topology", "topology"))
+
+        if detect_zone_topology_events:
+            condenser_superheat_fraction_index = 12
+            condenser_two_phase_fraction_index = 13
+
+            def condenser_zone_simplex_event(
+                _time_s: float,
+                augmented: np.ndarray,
+            ) -> float:
+                return float(
+                    0.9998
+                    - augmented[condenser_superheat_fraction_index]
+                    - augmented[condenser_two_phase_fraction_index]
+                )
+
+            setattr(condenser_zone_simplex_event, "terminal", True)
+            setattr(condenser_zone_simplex_event, "direction", -1.0)
+            configured_events.append(condenser_zone_simplex_event)
+            configured_event_codes.append("condenser_zone_simplex_boundary")
+            configured_event_kinds.append("topology")
+
+        solver_events = tuple(configured_events)
 
         if solve_ivp is None:
             raise _IntegrationFailure(
@@ -3381,13 +4868,15 @@ class SimulationEngine:
                     solution_states = np.empty(
                         (augmented_initial.size, 0), dtype=float
                     )
-                safety_hit: tuple[float, str, np.ndarray] | None = None
+                event_hit: tuple[float, str, str, np.ndarray] | None = None
                 if solver_events:
                     t_events = getattr(solution, "t_events", None)
                     y_events = getattr(solution, "y_events", None)
                     if t_events is not None and y_events is not None:
-                        candidates: list[tuple[float, str, np.ndarray]] = []
-                        for event_index, event_code in enumerate(safety_event_codes):
+                        candidates: list[tuple[float, str, str, np.ndarray]] = []
+                        for event_index, event_code in enumerate(
+                            configured_event_codes
+                        ):
                             if event_index >= len(t_events) or event_index >= len(y_events):
                                 continue
                             event_times = np.asarray(t_events[event_index], dtype=float)
@@ -3410,16 +4899,22 @@ class SimulationEngine:
                                         (
                                             float(event_time_s),
                                             event_code,
+                                            configured_event_kinds[event_index],
                                             np.asarray(
                                                 event_states[event_position], dtype=float
                                             ),
                                         )
                                     )
                         if candidates:
-                            safety_hit = min(candidates, key=lambda item: item[0])
+                            event_hit = min(candidates, key=lambda item: item[0])
 
-                if safety_hit is not None:
-                    reached_time_s, safety_event_code, event_state = safety_hit
+                if event_hit is not None:
+                    (
+                        reached_time_s,
+                        event_code,
+                        event_kind,
+                        event_state,
+                    ) = event_hit
                     expected_times = np.asarray(
                         [
                             value
@@ -3468,13 +4963,13 @@ class SimulationEngine:
                             saved_points.append(
                                 (
                                     requested_time_s,
-                                    np.asarray(point[:-2], dtype=float),
+                                    expand_active(point[:-2]),
                                     float(point[-2]),
                                     float(point[-1]),
                                 )
                             )
                         return _IntegrationOutcome(
-                            values=np.asarray(event_state[:-2], dtype=float),
+                            values=expand_active(event_state[:-2]),
                             attempted_methods=tuple(attempted_methods),
                             fallback_used=attempt > 0,
                             function_evaluations=total_evaluations,
@@ -3482,7 +4977,12 @@ class SimulationEngine:
                             refrigerant_energy_j=float(event_state[-1]),
                             saved_points=tuple(saved_points),
                             reached_time_s=reached_time_s,
-                            safety_event_code=safety_event_code,
+                            safety_event_code=(
+                                event_code if event_kind == "safety" else None
+                            ),
+                            topology_event_code=(
+                                event_code if event_kind == "topology" else None
+                            ),
                         )
                 terminal_reached = bool(
                     solution_times.ndim == 1
@@ -3519,13 +5019,13 @@ class SimulationEngine:
                         saved_points.append(
                             (
                                 requested_time_s,
-                                np.asarray(point[:-2], dtype=float),
+                                expand_active(point[:-2]),
                                 float(point[-2]),
                                 float(point[-1]),
                             )
                         )
                     return _IntegrationOutcome(
-                        values=np.asarray(final[:-2], dtype=float),
+                        values=expand_active(final[:-2]),
                         attempted_methods=tuple(attempted_methods),
                         fallback_used=attempt > 0,
                         function_evaluations=total_evaluations,
@@ -3565,11 +5065,38 @@ class SimulationEngine:
             )
 
     @staticmethod
+    def _combined_refrigerant_inventory(
+        state: _ContinuousState,
+        moving: MovingBoundaryModel,
+        config: SimulationConfig,
+    ) -> tuple[float, float, float, float]:
+        inventory = moving.inventory(state.moving_boundary())
+        intermediate_mass = 0.0
+        intermediate_energy = 0.0
+        if config.cycle.mode == RefrigerationCycleMode.TWO_STAGE_COMPRESSION:
+            intermediate = IntermediateInventoryModel(
+                config,
+                moving.properties,
+            ).inventory(
+                state.intermediate_pressure_pa,
+                state.intermediate_enthalpy_j_kg,
+            )
+            intermediate_mass = intermediate.mass_kg
+            intermediate_energy = intermediate.energy_j
+        return (
+            inventory.low_mass_kg + inventory.high_mass_kg + intermediate_mass,
+            inventory.low_energy_j + inventory.high_energy_j + intermediate_energy,
+            intermediate_mass,
+            intermediate_energy,
+        )
+
+    @staticmethod
     def _sanitize(
         state: _ContinuousState,
         config: SimulationConfig,
         high_pressure_ceiling_pa: float | None = None,
         moving: MovingBoundaryModel | None = None,
+        enforce_interstage_order: bool = True,
     ) -> _ContinuousState:
         values = state.as_array()
         if not np.all(np.isfinite(values)):
@@ -3584,26 +5111,71 @@ class SimulationEngine:
             or high_pressure_ceiling <= config.refrigerant.high_pressure_trip_pa
         ):
             raise ValueError("high-pressure ceiling must be finite and above the trip")
-        minimum_high_pressure = float(
-            np.nextafter(
-                _MINIMUM_LOW_PRESSURE_PA * _MINIMUM_PRESSURE_RATIO,
-                np.inf,
+        two_stage_unordered_equalization = bool(
+            config.cycle.mode == RefrigerationCycleMode.TWO_STAGE_COMPRESSION
+            and not enforce_interstage_order
+        )
+        minimum_high_pressure = (
+            _MINIMUM_LOW_PRESSURE_PA
+            if two_stage_unordered_equalization
+            else float(
+                np.nextafter(
+                    _MINIMUM_LOW_PRESSURE_PA * _MINIMUM_PRESSURE_RATIO,
+                    np.inf,
+                )
             )
         )
         high_pressure = min(
             max(state.high_pressure_pa, minimum_high_pressure),
             high_pressure_ceiling,
         )
-        low_pressure_upper = float(
-            np.nextafter(
-                high_pressure / _MINIMUM_PRESSURE_RATIO,
-                0.0,
+        low_pressure_upper = (
+            high_pressure_ceiling
+            if two_stage_unordered_equalization
+            else float(
+                np.nextafter(
+                    high_pressure / _MINIMUM_PRESSURE_RATIO,
+                    0.0,
+                )
             )
         )
         low_pressure = min(
             max(state.low_pressure_pa, _MINIMUM_LOW_PRESSURE_PA),
             low_pressure_upper,
         )
+        if (
+            config.cycle.mode == RefrigerationCycleMode.TWO_STAGE_COMPRESSION
+            and enforce_interstage_order
+        ):
+            pressure_gap = high_pressure - low_pressure
+            intermediate_margin = min(
+                max(1.0, 1.0e-6 * pressure_gap),
+                0.25 * pressure_gap,
+            )
+            intermediate_pressure = min(
+                max(
+                    state.intermediate_pressure_pa,
+                    low_pressure + intermediate_margin,
+                ),
+                high_pressure - intermediate_margin,
+            )
+        elif config.cycle.mode == RefrigerationCycleMode.TWO_STAGE_COMPRESSION:
+            # With both compressors stopped the three finite refrigerant
+            # volumes are communicating pressure nodes, not a compression
+            # sequence.  Their labelled pressures may cross while the signed
+            # equalization flows reverse.  Preserve that physical state and
+            # apply only the property-domain bounds; a strict low < pi < high
+            # remap is performed immediately before a normal restart.
+            intermediate_pressure = min(
+                max(state.intermediate_pressure_pa, _MINIMUM_LOW_PRESSURE_PA),
+                high_pressure_ceiling,
+            )
+        else:
+            intermediate_pressure = min(
+                max(state.intermediate_pressure_pa, low_pressure),
+                high_pressure,
+            )
+        intermediate_enthalpy = state.intermediate_enthalpy_j_kg
         evaporator_fraction = min(max(state.evaporator_two_phase_fraction, 1.0e-4), 0.9999)
         condenser_superheat = min(
             max(state.condenser_superheat_fraction, 1.0e-4),
@@ -3644,6 +5216,16 @@ class SimulationEngine:
             hot_gas_opening=min(max(state.hot_gas_opening, 0.0), 1.0),
             heater_output_w=min(max(state.heater_output_w, 0.0), config.controller.heater_max_w),
             compressor_speed_fraction=min(max(state.compressor_speed_fraction, 0.0), 1.0),
+            intermediate_pressure_pa=intermediate_pressure,
+            intermediate_enthalpy_j_kg=intermediate_enthalpy,
+            low_stage_compressor_speed_fraction=min(
+                max(state.low_stage_compressor_speed_fraction, 0.0),
+                1.0,
+            ),
+            high_stage_compressor_speed_fraction=min(
+                max(state.high_stage_compressor_speed_fraction, 0.0),
+                1.0,
+            ),
         )
 
     @staticmethod
@@ -3655,6 +5237,7 @@ class SimulationEngine:
         target_energy_j: float | None = None,
         reference_state: _ContinuousState | None = None,
         high_pressure_ceiling_pa: float | None = None,
+        enforce_interstage_order: bool = True,
     ) -> _ContinuousState:
         """Conservatively remap pressure after bounded state/mode projection."""
 
@@ -3666,6 +5249,8 @@ class SimulationEngine:
             evaporator_superheat_k: float | None = None,
             condenser_superheat_fraction: float | None = None,
             condenser_two_phase_fraction: float | None = None,
+            intermediate_pressure_pa: float | None = None,
+            intermediate_enthalpy_j_kg: float | None = None,
         ) -> tuple[float, float]:
             candidate = _ContinuousState(
                 **{
@@ -3699,21 +5284,53 @@ class SimulationEngine:
                         if condenser_two_phase_fraction is None
                         else condenser_two_phase_fraction
                     ),
+                    "intermediate_pressure_pa": (
+                        state.intermediate_pressure_pa
+                        if intermediate_pressure_pa is None
+                        else intermediate_pressure_pa
+                    ),
+                    "intermediate_enthalpy_j_kg": (
+                        state.intermediate_enthalpy_j_kg
+                        if intermediate_enthalpy_j_kg is None
+                        else intermediate_enthalpy_j_kg
+                    ),
                 }
             )
             inventory = moving.inventory(candidate.moving_boundary())
+            intermediate_mass = 0.0
+            intermediate_energy = 0.0
+            if config.cycle.mode == RefrigerationCycleMode.TWO_STAGE_COMPRESSION:
+                intermediate = IntermediateInventoryModel(
+                    config,
+                    moving.properties,
+                ).inventory(
+                    candidate.intermediate_pressure_pa,
+                    candidate.intermediate_enthalpy_j_kg,
+                )
+                intermediate_mass = intermediate.mass_kg
+                intermediate_energy = intermediate.energy_j
             return (
-                inventory.low_mass_kg + inventory.high_mass_kg,
-                inventory.low_energy_j + inventory.high_energy_j,
+                inventory.low_mass_kg + inventory.high_mass_kg + intermediate_mass,
+                inventory.low_energy_j + inventory.high_energy_j + intermediate_energy,
             )
 
         def mass_with(high_pressure_pa: float | None = None, low_pressure_pa: float | None = None) -> float:
             return inventory_with(high_pressure_pa, low_pressure_pa)[0]
 
         if target_energy_j is not None:
+            two_stage_projection = (
+                config.cycle.mode
+                == RefrigerationCycleMode.TWO_STAGE_COMPRESSION
+            )
+            project_interstage_state = (
+                two_stage_projection and enforce_interstage_order
+            )
+            project_pressure_order = bool(
+                not two_stage_projection or enforce_interstage_order
+            )
+
             def scaled_from(source: _ContinuousState) -> np.ndarray:
-                return np.asarray(
-                    [
+                values = [
                         source.low_pressure_pa / 1.0e6,
                         source.high_pressure_pa / 1.0e6,
                         source.evaporator_two_phase_fraction,
@@ -3721,9 +5338,15 @@ class SimulationEngine:
                         source.condenser_superheat_fraction,
                         source.condenser_two_phase_fraction,
                         source.condenser_subcool_k / 10.0,
-                    ],
-                    dtype=float,
-                )
+                    ]
+                if project_interstage_state:
+                    values.extend(
+                        [
+                            source.intermediate_pressure_pa / 1.0e6,
+                            source.intermediate_enthalpy_j_kg / 1.0e5,
+                        ]
+                    )
+                return np.asarray(values, dtype=float)
 
             scaled = scaled_from(state)
             projection_origin = scaled.copy()
@@ -3734,6 +5357,82 @@ class SimulationEngine:
                 else high_pressure_ceiling_pa
             )
             energy_scale = max(abs(target_energy_j), 1.0e6)
+            # ``_sanitize`` protects the finite interstage control volume by
+            # moving p_i back between p_low and p_high.  A legacy charge
+            # projection could instead move p_low above the fixed p_i, return
+            # an exactly charge-matched state, and then lose that match when
+            # sanitization shifted p_i.  Keep the projected high/low pressures
+            # around the conserved interstage state so the subsequent sanitize
+            # operation is idempotent for refrigerant inventory.
+            maximum_pressure_span_pa = max(high_max - low_min, 1.0)
+            interstage_projection_margin_scaled = (
+                min(
+                    # Keep one control-interval of numerical headroom near
+                    # off-cycle equalization.  A single-Pascal ordering gap is
+                    # mathematically strict but not dynamically viable: the
+                    # three finite inventories can move by several kPa during
+                    # the next sampled interval, leaving the BDF state outside
+                    # the assumed low < intermediate < high topology before
+                    # the following conservative projection.  One per mille
+                    # of the admissible pressure span is still negligible on
+                    # the equipment scale while preventing that branch cross.
+                    max(1.0, 1.0e-3 * maximum_pressure_span_pa),
+                    0.25 * maximum_pressure_span_pa,
+                )
+                / 1.0e6
+            )
+            condenser_zone_sum_limit = 0.9998
+            if two_stage_projection:
+                # Leave a small interior simplex gap after a topology remap so
+                # the next solve starts away from the disappearing-subcool
+                # event face.  This is the zone analogue of the interstage
+                # pressure hysteresis above; it avoids an immediate root at the
+                # same time without claiming a resolved geometric zone.
+                condenser_zone_sum_limit = min(
+                    condenser_zone_sum_limit,
+                    1.0
+                    - max(
+                        10.0 * config.condenser.minimum_zone_fraction,
+                        1.0e-3,
+                    ),
+                )
+
+            def interstage_order_is_feasible(vector: np.ndarray) -> bool:
+                if not project_interstage_state:
+                    return True
+                return bool(
+                    vector[0] + interstage_projection_margin_scaled
+                    <= vector[7] + 1.0e-12
+                    and vector[7]
+                    + interstage_projection_margin_scaled
+                    <= vector[1] + 1.0e-12
+                )
+
+            def interstage_order_constraint(vector: np.ndarray) -> np.ndarray:
+                if not project_interstage_state:
+                    return np.asarray([1.0, 1.0], dtype=float)
+                return np.asarray(
+                    [
+                        vector[7]
+                        - interstage_projection_margin_scaled
+                        - vector[0],
+                        vector[1]
+                        - vector[7]
+                        - interstage_projection_margin_scaled,
+                    ],
+                    dtype=float,
+                )
+
+            def pressure_order_is_feasible(vector: np.ndarray) -> bool:
+                return bool(
+                    not project_pressure_order
+                    or vector[1] >= vector[0] * 1.001 - 1.0e-10
+                )
+
+            def pressure_order_constraint(vector: np.ndarray) -> float:
+                if not project_pressure_order:
+                    return 1.0
+                return float(vector[1] - 1.001 * vector[0])
 
             def residual(vector: np.ndarray) -> np.ndarray:
                 low_pressure_pa = float(vector[0] * 1.0e6)
@@ -3743,6 +5442,16 @@ class SimulationEngine:
                 condenser_superheat_fraction = float(vector[4])
                 condenser_two_phase_fraction = float(vector[5])
                 subcool_k = float(vector[6] * 10.0)
+                intermediate_pressure_pa = (
+                    float(vector[7] * 1.0e6)
+                    if project_interstage_state
+                    else None
+                )
+                intermediate_enthalpy_j_kg = (
+                    float(vector[8] * 1.0e5)
+                    if project_interstage_state
+                    else None
+                )
                 mass, energy = inventory_with(
                     high_pressure_pa=high_pressure_pa,
                     low_pressure_pa=low_pressure_pa,
@@ -3751,6 +5460,10 @@ class SimulationEngine:
                     evaporator_superheat_k=evaporator_superheat_k,
                     condenser_superheat_fraction=condenser_superheat_fraction,
                     condenser_two_phase_fraction=condenser_two_phase_fraction,
+                    intermediate_pressure_pa=intermediate_pressure_pa,
+                    intermediate_enthalpy_j_kg=(
+                        intermediate_enthalpy_j_kg
+                    ),
                 )
                 return np.asarray(
                     [
@@ -3771,6 +5484,18 @@ class SimulationEngine:
                         "condenser_superheat_fraction": float(vector[4]),
                         "condenser_two_phase_fraction": float(vector[5]),
                         "condenser_subcool_k": float(vector[6] * 10.0),
+                        **(
+                            {
+                                "intermediate_pressure_pa": float(
+                                    vector[7] * 1.0e6
+                                ),
+                                "intermediate_enthalpy_j_kg": float(
+                                    vector[8] * 1.0e5
+                                ),
+                            }
+                            if project_interstage_state
+                            else {}
+                        ),
                     }
                 )
 
@@ -3792,15 +5517,18 @@ class SimulationEngine:
                     np.all(np.isfinite(conservation))
                     and float(np.max(np.abs(conservation)))
                     < conservation_tolerance
-                    and vector[1] >= vector[0] * 1.001 - 1.0e-10
-                    and vector[4] + vector[5] <= 0.9998 + 1.0e-10
+                    and pressure_order_is_feasible(vector)
+                    and interstage_order_is_feasible(vector)
+                    and vector[4] + vector[5]
+                    <= condenser_zone_sum_limit + 1.0e-10
                 )
 
             def minimum_distance_candidate(candidate: np.ndarray) -> np.ndarray:
                 """Select the nearest conservative branch in scaled state space.
 
-                Mass and energy provide only two equations for seven moving-
-                boundary states.  A residual-only least-squares solve can
+                Mass and energy provide only two equations for the moving-
+                boundary and optional interstage states.  A residual-only
+                least-squares solve can
                 therefore converge to a remote point on the five-dimensional
                 conservation manifold.  Use its feasible result only as a warm
                 start for the actual projection: minimum scaled displacement
@@ -3811,84 +5539,122 @@ class SimulationEngine:
                 """
 
                 baseline = np.asarray(candidate, dtype=float).copy()
-                if minimize is None or not candidate_is_feasible(baseline):
+                if minimize is None:
                     return baseline
-                baseline_distance = float(
-                    np.linalg.norm(baseline - projection_origin)
+                baseline_is_feasible = candidate_is_feasible(baseline)
+                baseline_distance = (
+                    float(np.linalg.norm(baseline - projection_origin))
+                    if baseline_is_feasible
+                    else float("inf")
                 )
-                if baseline_distance <= 1.0e-14:
+                if baseline_is_feasible and baseline_distance <= 1.0e-14:
                     return baseline
 
                 constraints = (
                     {"type": "eq", "fun": residual},
                     {
                         "type": "ineq",
-                        "fun": lambda vector: float(
-                            vector[1] - 1.001 * vector[0]
-                        ),
+                        "fun": pressure_order_constraint,
                     },
                     {
                         "type": "ineq",
                         "fun": lambda vector: float(
-                            0.9998 - vector[4] - vector[5]
+                            condenser_zone_sum_limit - vector[4] - vector[5]
                         ),
                     },
+                    {
+                        "type": "ineq",
+                        "fun": interstage_order_constraint,
+                    },
                 )
-                try:
-                    solution = minimize(
-                        lambda vector: 0.5
-                        * float(
-                            np.dot(
+                # SLSQP accepts an infeasible start.  This matters at an
+                # off-cycle pressure-order boundary: the bounded
+                # least-squares residual can be close to conservation without
+                # being an exact feasible point, while the equality-constrained
+                # minimum-distance problem still has a local solution.  Try
+                # both the unprojected origin and the residual-solver candidate
+                # and retain only independently verified feasible results.
+                seeds = [
+                    np.minimum(np.maximum(projection_origin, lower), upper),
+                    np.minimum(np.maximum(baseline, lower), upper),
+                ]
+                best = baseline if baseline_is_feasible else None
+                best_distance = baseline_distance
+                for seed in seeds:
+                    try:
+                        solution = minimize(
+                            lambda vector: 0.5
+                            * float(
+                                np.dot(
+                                    vector - projection_origin,
+                                    vector - projection_origin,
+                                )
+                            ),
+                            seed,
+                            jac=lambda vector: np.asarray(
                                 vector - projection_origin,
-                                vector - projection_origin,
-                            )
-                        ),
-                        baseline,
-                        jac=lambda vector: np.asarray(
-                            vector - projection_origin,
-                            dtype=float,
-                        ),
-                        method="SLSQP",
-                        bounds=tuple(zip(lower, upper)),
-                        constraints=constraints,
-                        options={"ftol": 1.0e-14, "maxiter": 300},
-                    )
+                                dtype=float,
+                            ),
+                            method="SLSQP",
+                            bounds=tuple(zip(lower, upper)),
+                            constraints=constraints,
+                            options={"ftol": 1.0e-14, "maxiter": 300},
+                        )
+                    except Exception:
+                        continue
                     refined = np.asarray(solution.x, dtype=float)
-                    optimizer_succeeded = bool(solution.success)
-                except Exception:
-                    # This is a best-effort tie-breaker.  Any optimizer or
-                    # property-backend failure must preserve the already
-                    # verified conservative branch rather than fail the run.
-                    return baseline
-
-                refined_distance = float(
-                    np.linalg.norm(refined - projection_origin)
-                )
-                distance_tolerance = max(1.0e-12, 1.0e-9 * baseline_distance)
-                if (
-                    not optimizer_succeeded
-                    or not candidate_is_feasible(refined)
-                    or not isfinite(refined_distance)
-                    or refined_distance > baseline_distance + distance_tolerance
-                ):
-                    return baseline
-                return refined
+                    refined_distance = float(
+                        np.linalg.norm(refined - projection_origin)
+                    )
+                    if (
+                        bool(solution.success)
+                        and candidate_is_feasible(refined)
+                        and isfinite(refined_distance)
+                        and refined_distance < best_distance
+                    ):
+                        best = refined
+                        best_distance = refined_distance
+                return baseline if best is None else best
 
             if least_squares is not None:
                 high_max_scaled = high_max / 1.0e6
 
                 def constrained_residual(vector: np.ndarray) -> np.ndarray:
                     conservation = residual(vector)
-                    pressure_order = max(vector[0] * 1.001 - vector[1], 0.0)
-                    zone_sum = max(vector[4] + vector[5] - 0.9998, 0.0)
+                    pressure_order = max(
+                        -pressure_order_constraint(vector),
+                        0.0,
+                    )
+                    zone_sum = max(
+                        vector[4] + vector[5] - condenser_zone_sum_limit,
+                        0.0,
+                    )
+                    interstage_order = np.minimum(
+                        interstage_order_constraint(vector),
+                        0.0,
+                    )
                     return np.concatenate(
-                        (conservation, [10.0 * pressure_order, 10.0 * zone_sum])
+                        (
+                            conservation,
+                            [10.0 * pressure_order, 10.0 * zone_sum],
+                            10.0 * interstage_order,
+                        )
                     )
 
+                minimum_high_pressure_scaled = (
+                    low_min * _MINIMUM_PRESSURE_RATIO / 1.0e6
+                    if project_pressure_order
+                    else low_min / 1.0e6
+                )
+                maximum_low_pressure_scaled = (
+                    high_max_scaled / _MINIMUM_PRESSURE_RATIO
+                    if project_pressure_order
+                    else high_max_scaled
+                )
                 lower = np.asarray(
                     [
                         low_min / 1.0e6,
-                        low_min * _MINIMUM_PRESSURE_RATIO / 1.0e6,
+                        minimum_high_pressure_scaled,
                         1.0e-4,
                         0.01,
                         1.0e-4,
@@ -3898,7 +5664,7 @@ class SimulationEngine:
                 )
                 upper = np.asarray(
                     [
-                        high_max_scaled / _MINIMUM_PRESSURE_RATIO,
+                        maximum_low_pressure_scaled,
                         high_max_scaled,
                         0.9999,
                         config.refrigerant.maximum_evaporator_superheat_k / 10.0,
@@ -3907,6 +5673,28 @@ class SimulationEngine:
                         config.refrigerant.maximum_condenser_subcool_k / 10.0,
                     ]
                 )
+                if project_interstage_state:
+                    intermediate_enthalpy_scaled = (
+                        state.intermediate_enthalpy_j_kg / 1.0e5
+                    )
+                    lower = np.concatenate(
+                        (
+                            lower,
+                            [
+                                low_min / 1.0e6,
+                                intermediate_enthalpy_scaled - 2.0,
+                            ],
+                        )
+                    )
+                    upper = np.concatenate(
+                        (
+                            upper,
+                            [
+                                high_max_scaled,
+                                intermediate_enthalpy_scaled + 2.0,
+                            ],
+                        )
+                    )
                 current_conservation = residual(scaled)
                 # The independent-superheat EEV model can repeatedly touch a
                 # moving-zone boundary during startup.  In that mode a full
@@ -3922,8 +5710,10 @@ class SimulationEngine:
                 if (
                     float(np.max(np.abs(current_conservation)))
                     < projection_skip_tolerance
-                    and scaled[1] >= scaled[0] * 1.001 - 1.0e-10
-                    and scaled[4] + scaled[5] <= 0.9998 + 1.0e-10
+                    and pressure_order_is_feasible(scaled)
+                    and interstage_order_is_feasible(scaled)
+                    and scaled[4] + scaled[5]
+                    <= condenser_zone_sum_limit + 1.0e-10
                 ):
                     # The integration itself already conserves charge and
                     # refrigerant energy.  Avoid an underdetermined nonlinear
@@ -3955,10 +5745,15 @@ class SimulationEngine:
                         continue
                     candidate = solution.x
                     conservation = residual(candidate)
+                    nearest_candidate = minimum_distance_candidate(candidate)
+                    if candidate_is_feasible(nearest_candidate):
+                        return projected_state(nearest_candidate)
                     if (
                         float(np.max(np.abs(conservation))) < 1.0e-8
-                        and candidate[1] >= candidate[0] * 1.001 - 1.0e-10
-                        and candidate[4] + candidate[5] <= 0.9998 + 1.0e-10
+                        and pressure_order_is_feasible(candidate)
+                        and interstage_order_is_feasible(candidate)
+                        and candidate[4] + candidate[5]
+                        <= condenser_zone_sum_limit + 1.0e-10
                     ):
                         return projected_state(minimum_distance_candidate(candidate))
                     candidate_norm = float(np.linalg.norm(conservation))
@@ -3971,7 +5766,7 @@ class SimulationEngine:
                 if float(np.max(np.abs(base_residual))) < 1.0e-9:
                     return projected_state(minimum_distance_candidate(scaled))
                 jacobian_columns = []
-                for index in range(7):
+                for index in range(scaled.size):
                     step = max(abs(scaled[index]) * 1.0e-5, 1.0e-6)
                     shifted = scaled.copy()
                     shifted[index] += step
@@ -3985,12 +5780,20 @@ class SimulationEngine:
                 for scale in (1.0, 0.5, 0.25, 0.1, 0.05):
                     candidate = scaled + scale * delta
                     candidate[0] = min(
-                        max(candidate[0], low_min / 1.0e6),
-                        high_max / _MINIMUM_PRESSURE_RATIO / 1.0e6,
+                        max(candidate[0], lower[0]),
+                        upper[0],
                     )
                     candidate[1] = min(
-                        max(candidate[1], candidate[0] * _MINIMUM_PRESSURE_RATIO),
-                        high_max / 1.0e6,
+                        max(
+                            candidate[1],
+                            (
+                                candidate[0] * _MINIMUM_PRESSURE_RATIO
+                                if project_pressure_order
+                                else lower[1]
+                            ),
+                            lower[1],
+                        ),
+                        upper[1],
                     )
                     candidate[2] = min(max(candidate[2], 1.0e-4), 0.9999)
                     candidate[3] = min(
@@ -4000,12 +5803,28 @@ class SimulationEngine:
                     candidate[4] = min(max(candidate[4], 1.0e-4), 0.9997)
                     candidate[5] = min(
                         max(candidate[5], 1.0e-4),
-                        0.9998 - candidate[4],
+                        condenser_zone_sum_limit - candidate[4],
                     )
                     candidate[6] = min(
                         max(candidate[6], 0.01),
                         config.refrigerant.maximum_condenser_subcool_k / 10.0,
                     )
+                    if project_interstage_state:
+                        candidate[7] = min(
+                            max(
+                                candidate[7],
+                                candidate[0]
+                                + interstage_projection_margin_scaled,
+                                lower[7],
+                            ),
+                            candidate[1]
+                            - interstage_projection_margin_scaled,
+                            upper[7],
+                        )
+                        candidate[8] = min(
+                            max(candidate[8], lower[8]),
+                            upper[8],
+                        )
                     candidate_residual = residual(candidate)
                     if np.linalg.norm(candidate_residual) < np.linalg.norm(base_residual):
                         scaled = candidate
@@ -4033,10 +5852,15 @@ class SimulationEngine:
                 if solution is not None:
                     candidate = solution.x
                     conservation = residual(candidate)
+                    nearest_candidate = minimum_distance_candidate(candidate)
+                    if candidate_is_feasible(nearest_candidate):
+                        return projected_state(nearest_candidate)
                     if (
                         float(np.max(np.abs(conservation))) < 1.0e-8
-                        and candidate[1] >= candidate[0] * 1.001 - 1.0e-10
-                        and candidate[4] + candidate[5] <= 0.9998 + 1.0e-10
+                        and pressure_order_is_feasible(candidate)
+                        and interstage_order_is_feasible(candidate)
+                        and candidate[4] + candidate[5]
+                        <= condenser_zone_sum_limit + 1.0e-10
                     ):
                         return projected_state(minimum_distance_candidate(candidate))
                     if float(np.linalg.norm(conservation)) < float(
@@ -4044,12 +5868,175 @@ class SimulationEngine:
                     ):
                         scaled = candidate
 
+            # Close the final few floating-point decades without relaxing the
+            # exact-conservation acceptance threshold.  The augmented
+            # residual above includes inactive inequality rows; once the
+            # candidate is already inside all bounds those zero rows can make
+            # TRF terminate on ``xtol`` with a 1e-8-scale mass/energy residual.
+            # A residual-only dogbox polish keeps the same physical bounds and
+            # is accepted only through ``candidate_is_feasible`` below.
+            if least_squares is not None:
+                try:
+                    polished_solution = least_squares(
+                        residual,
+                        np.minimum(np.maximum(scaled, lower), upper),
+                        bounds=(lower, upper),
+                        method="dogbox",
+                        xtol=1.0e-14,
+                        ftol=1.0e-14,
+                        gtol=1.0e-14,
+                        max_nfev=500,
+                    )
+                except (ValueError, PropertyError):
+                    polished_solution = None
+                if polished_solution is not None:
+                    polished = np.asarray(polished_solution.x, dtype=float)
+                    if candidate_is_feasible(polished):
+                        return projected_state(
+                            minimum_distance_candidate(polished)
+                        )
+
             final_residual = residual(scaled)
             raise RuntimeError(
                 f"requested charge {target_mass_kg:g} kg: charge projection failed "
                 f"with relative mass error {final_residual[0]:.6g} and normalized "
                 f"energy error {final_residual[1]:.6g}"
             )
+
+        if (
+            config.cycle.mode == RefrigerationCycleMode.TWO_STAGE_COMPRESSION
+            and minimize is not None
+        ):
+            # During compressor-off equalization the interstage inventory is a
+            # genuine differential control volume.  Do not use it as an
+            # algebraic slack variable, and do not force the global energy
+            # quadrature residual back into that volume.  Project only the
+            # seven moving-boundary coordinates onto the exact charge manifold
+            # with the smallest scaled displacement.  Energy conservation is
+            # still evaluated independently by the run diagnostics, while
+            # topology/restart remaps use the mass+energy branch above.
+            origin = np.asarray(
+                [
+                    state.low_pressure_pa / 1.0e6,
+                    state.high_pressure_pa / 1.0e6,
+                    state.evaporator_two_phase_fraction,
+                    state.evaporator_superheat_k / 10.0,
+                    state.condenser_superheat_fraction,
+                    state.condenser_two_phase_fraction,
+                    state.condenser_subcool_k / 10.0,
+                ],
+                dtype=float,
+            )
+            high_max = (
+                _runtime_high_pressure_ceiling_pa(config)
+                if high_pressure_ceiling_pa is None
+                else high_pressure_ceiling_pa
+            )
+            zone_sum_limit = min(
+                0.9998,
+                1.0
+                - max(
+                    10.0 * config.condenser.minimum_zone_fraction,
+                    1.0e-3,
+                ),
+            )
+            lower = np.asarray(
+                [
+                    _MINIMUM_LOW_PRESSURE_PA / 1.0e6,
+                    _MINIMUM_LOW_PRESSURE_PA
+                    * _MINIMUM_PRESSURE_RATIO
+                    / 1.0e6,
+                    1.0e-4,
+                    0.01,
+                    1.0e-4,
+                    1.0e-4,
+                    0.01,
+                ],
+                dtype=float,
+            )
+            upper = np.asarray(
+                [
+                    high_max / _MINIMUM_PRESSURE_RATIO / 1.0e6,
+                    high_max / 1.0e6,
+                    0.9999,
+                    config.refrigerant.maximum_evaporator_superheat_k / 10.0,
+                    0.9997,
+                    0.9997,
+                    config.refrigerant.maximum_condenser_subcool_k / 10.0,
+                ],
+                dtype=float,
+            )
+
+            def mass_only_state(vector: np.ndarray) -> _ContinuousState:
+                return _ContinuousState(
+                    **{
+                        **{
+                            item.name: getattr(state, item.name)
+                            for item in fields(state)
+                        },
+                        "low_pressure_pa": float(vector[0] * 1.0e6),
+                        "high_pressure_pa": float(vector[1] * 1.0e6),
+                        "evaporator_two_phase_fraction": float(vector[2]),
+                        "evaporator_superheat_k": float(vector[3] * 10.0),
+                        "condenser_superheat_fraction": float(vector[4]),
+                        "condenser_two_phase_fraction": float(vector[5]),
+                        "condenser_subcool_k": float(vector[6] * 10.0),
+                    }
+                )
+
+            def mass_only_residual(vector: np.ndarray) -> float:
+                candidate = mass_only_state(vector)
+                mass = SimulationEngine._combined_refrigerant_inventory(
+                    candidate,
+                    moving,
+                    config,
+                )[0]
+                return float((mass - target_mass_kg) / target_mass_kg)
+
+            constraints = (
+                {"type": "eq", "fun": mass_only_residual},
+                {
+                    "type": "ineq",
+                    "fun": lambda vector: float(
+                        vector[1] - _MINIMUM_PRESSURE_RATIO * vector[0]
+                    ),
+                },
+                {
+                    "type": "ineq",
+                    "fun": lambda vector: float(
+                        zone_sum_limit - vector[4] - vector[5]
+                    ),
+                },
+            )
+            try:
+                solution = minimize(
+                    lambda vector: 0.5
+                    * float(np.dot(vector - origin, vector - origin)),
+                    np.minimum(np.maximum(origin, lower), upper),
+                    jac=lambda vector: np.asarray(vector - origin, dtype=float),
+                    method="SLSQP",
+                    bounds=tuple(zip(lower, upper)),
+                    constraints=constraints,
+                    options={"ftol": 1.0e-14, "maxiter": 300},
+                )
+            except (ValueError, PropertyError):
+                solution = None
+            if solution is not None:
+                candidate = np.asarray(solution.x, dtype=float)
+                try:
+                    mass_error = abs(mass_only_residual(candidate))
+                except (ValueError, PropertyError):
+                    mass_error = float("inf")
+                if (
+                    bool(solution.success)
+                    and np.all(np.isfinite(candidate))
+                    and mass_error < 1.0e-8
+                    and candidate[1]
+                    >= _MINIMUM_PRESSURE_RATIO * candidate[0] - 1.0e-10
+                    and candidate[4] + candidate[5]
+                    <= zone_sum_limit + 1.0e-10
+                ):
+                    return mass_only_state(candidate)
 
         def find_root(values: np.ndarray, evaluator: Callable[[float], float]) -> float | None:
             samples: list[tuple[float, float]] = []
@@ -4141,6 +6128,10 @@ class SimulationEngine:
                 1.0,
                 max(config.controller.heater_max_w, 1.0),
                 1.0,
+                1.0e6,
+                1.0e5,
+                1.0,
+                1.0,
             ],
             dtype=float,
         )
@@ -4166,7 +6157,11 @@ class SimulationEngine:
         projection_correction_norm: float = 0.0,
     ) -> dict[str, float | bool | str]:
         inventory = moving.inventory(state.moving_boundary())
-        mass = inventory.low_mass_kg + inventory.high_mass_kg
+        mass = SimulationEngine._combined_refrigerant_inventory(
+            state,
+            moving,
+            config,
+        )[0]
         eev_outlet_state = moving.properties.state_ph(
             state.low_pressure_pa,
             physics.condenser_outlet_state.enthalpy_j_kg,
@@ -4223,6 +6218,19 @@ class SimulationEngine:
                 f"{prefix}_density_kg_m3": thermo.density_kg_m3,
             }
 
+        def optional_state_columns(
+            prefix: str,
+            thermo: ThermoState | None,
+        ) -> dict[str, float]:
+            if thermo is not None:
+                return state_columns(prefix, thermo)
+            return {
+                f"{prefix}_temperature_k": float("nan"),
+                f"{prefix}_pressure_pa": float("nan"),
+                f"{prefix}_enthalpy_j_kg": float("nan"),
+                f"{prefix}_density_kg_m3": float("nan"),
+            }
+
         cycle_point_columns: dict[str, float] = {}
         for prefix, thermo in (
             ("compressor_suction", physics.compressor_suction_state),
@@ -4235,6 +6243,25 @@ class SimulationEngine:
             ("eev_outlet", eev_outlet_state),
         ):
             cycle_point_columns.update(state_columns(prefix, thermo))
+        two_stage_active = (
+            physics.cycle_mode
+            == RefrigerationCycleMode.TWO_STAGE_COMPRESSION.value
+        )
+        for prefix, thermo in (
+            (
+                "low_stage_suction",
+                physics.compressor_suction_state if two_stage_active else None,
+            ),
+            ("low_stage_discharge", physics.low_stage_discharge_state),
+            ("intercooler_inlet", physics.low_stage_discharge_state),
+            ("intercooler_outlet", physics.intercooler_outlet_state),
+            ("high_stage_suction", physics.intercooler_outlet_state),
+            (
+                "high_stage_discharge",
+                physics.compressor_discharge_state if two_stage_active else None,
+            ),
+        ):
+            cycle_point_columns.update(optional_state_columns(prefix, thermo))
         # CoolProp may return a tiny H(P, H) round-trip residual for mixtures.
         # The valve model itself is exactly isenthalpic, so preserve the input
         # enthalpy as the public output contract while retaining the PH-derived
@@ -4261,6 +6288,10 @@ class SimulationEngine:
         boundary_power = SimulationEngine._total_boundary_power(physics, state, config)
         return {
             "time_s": time_s,
+            "cycle_mode": physics.cycle_mode,
+            "cycle_transient_support_level": (
+                config.cycle.transient_support_level
+            ),
             "tank_in_loop": config.tank.in_loop,
             "active_coolant_volume_m3": config.tank.active_volume_m3,
             "active_coolant_ambient_ua_w_k": config.tank.active_ambient_ua_w_k,
@@ -4327,6 +6358,26 @@ class SimulationEngine:
                 if command.compressor_running
                 else 0.0
             ),
+            "low_stage_compressor_speed_fraction": (
+                state.low_stage_compressor_speed_fraction
+                if two_stage_active
+                else float("nan")
+            ),
+            "high_stage_compressor_speed_fraction": (
+                state.high_stage_compressor_speed_fraction
+                if two_stage_active
+                else float("nan")
+            ),
+            "low_stage_compressor_speed_target_fraction": (
+                physics.low_stage_speed_target_fraction
+                if two_stage_active
+                else float("nan")
+            ),
+            "high_stage_compressor_speed_target_fraction": (
+                physics.high_stage_speed_target_fraction
+                if two_stage_active
+                else float("nan")
+            ),
             "compressor_running": command.compressor_running,
             "compressor_request": command.actuators.compressor_request,
             "compressor_request_blocked": command.compressor_request_blocked,
@@ -4338,6 +6389,46 @@ class SimulationEngine:
                 physics.coolant_to_evaporator_heat_w
             ),
             "compressor_power_w": physics.compressor_power_w,
+            "intermediate_pressure_pa": physics.intermediate_pressure_pa,
+            "low_stage_compressor_power_w": (
+                physics.low_stage_power_w if two_stage_active else float("nan")
+            ),
+            "high_stage_compressor_power_w": (
+                physics.high_stage_power_w if two_stage_active else float("nan")
+            ),
+            "intercooler_heat_rejection_w": (
+                physics.intercooler_heat_w if two_stage_active else float("nan")
+            ),
+            "low_stage_refrigerant_mass_flow_kg_s": (
+                physics.low_stage_mass_flow_kg_s
+                if two_stage_active
+                else float("nan")
+            ),
+            "high_stage_refrigerant_mass_flow_kg_s": (
+                physics.high_stage_mass_flow_kg_s
+                if two_stage_active
+                else float("nan")
+            ),
+            "intermediate_refrigerant_mass_kg": (
+                physics.intermediate_refrigerant_mass_kg
+                if two_stage_active
+                else float("nan")
+            ),
+            "intermediate_refrigerant_energy_j": (
+                physics.intermediate_refrigerant_energy_j
+                if two_stage_active
+                else float("nan")
+            ),
+            "intermediate_mass_balance_residual_kg_s": (
+                physics.intermediate_mass_balance_residual_kg_s
+                if two_stage_active
+                else float("nan")
+            ),
+            "intermediate_energy_balance_residual_w": (
+                physics.intermediate_energy_balance_residual_w
+                if two_stage_active
+                else float("nan")
+            ),
             "compressor_refrigerant_power_w": (
                 physics.compressor_refrigerant_power_w
             ),
@@ -4421,6 +6512,16 @@ class SimulationEngine:
             "pressure_equalization_mass_flow_kg_s": (
                 physics.pressure_equalization_mass_flow_kg_s
             ),
+            "high_to_intermediate_equalization_mass_flow_kg_s": (
+                physics.high_to_intermediate_equalization_mass_flow_kg_s
+                if two_stage_active
+                else float("nan")
+            ),
+            "intermediate_to_low_equalization_mass_flow_kg_s": (
+                physics.intermediate_to_low_equalization_mass_flow_kg_s
+                if two_stage_active
+                else float("nan")
+            ),
             "refrigerant_inventory_mass_rate_kg_s": (
                 physics.eev_refrigerant_mass_flow_kg_s
                 + physics.hot_gas_bypass_mass_flow_kg_s
@@ -4454,6 +6555,38 @@ class SimulationEngine:
         )
 
     @staticmethod
+    def _normalized_energy_residual(
+        stored_energy_change_j: float,
+        signed_boundary_energy_j: float,
+        resolved_boundary_energy_throughput_j: float,
+    ) -> float:
+        """Return a cancellation-safe normalized first-law residual.
+
+        Heating, cooling and compressor work can nearly cancel over a complete
+        scenario.  Dividing the residual only by the small *net* boundary
+        energy then reports a large percentage for a few joules of numerical
+        closure error.  The resolved throughput is the sum of the absolute
+        signed-energy increments over integration segments, so it retains the
+        actual energy scale without changing the signed balance itself.
+        """
+
+        stored_change = float(stored_energy_change_j)
+        boundary_energy = float(signed_boundary_energy_j)
+        throughput = float(resolved_boundary_energy_throughput_j)
+        if not all(
+            isfinite(value)
+            for value in (stored_change, boundary_energy, throughput)
+        ):
+            return float("inf")
+        denominator = max(
+            abs(stored_change),
+            abs(boundary_energy),
+            max(throughput, 0.0),
+            1.0,
+        )
+        return (stored_change - boundary_energy) / denominator
+
+    @staticmethod
     def _summary(
         frame: pd.DataFrame,
         events: list[EventRecord],
@@ -4465,6 +6598,10 @@ class SimulationEngine:
                 "completed": False,
                 "rows": 0.0,
                 "resolved_event_time_s": event_time_s,
+                "cycle_mode": config.cycle.mode.value,
+                "cycle_transient_support_level": (
+                    config.cycle.transient_support_level
+                ),
             }
         error = frame["tank_temperature_k"] - config.tank.setpoint_k
         band = error.abs() <= 0.2
@@ -4487,6 +6624,10 @@ class SimulationEngine:
             "completed": True,
             "rows": float(len(frame)),
             "resolved_event_time_s": event_time_s,
+            "cycle_mode": config.cycle.mode.value,
+            "cycle_transient_support_level": (
+                config.cycle.transient_support_level
+            ),
             "first_band_time_s": first_band,
             "stable_time_s": stable_time,
             "recovery_time_s": recovery_time,

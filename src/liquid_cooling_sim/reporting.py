@@ -8,7 +8,7 @@ from math import isfinite
 
 import numpy as np
 
-from .config import ScenarioId, SimulationConfig
+from .config import RefrigerationCycleMode, ScenarioId, SimulationConfig
 from .display_units import DisplayUnits
 from .engine import EventRecord, SimulationResult, build_effective_config
 from .scenarios import (
@@ -79,6 +79,9 @@ class TechnicalInterpretationReport:
     verdict: str
     selected_label: str
     technical_summary: tuple[str, ...]
+    cycle_scope: tuple[tuple[str, str], ...]
+    cycle_equivalent_metrics: tuple[tuple[str, str], ...]
+    calibration_data_requirements: tuple[str, ...]
     findings: tuple[ReportFinding, ...]
     metric_definitions: tuple[dict[str, str], ...]
     methods: tuple[str, ...]
@@ -106,6 +109,44 @@ class TechnicalInterpretationReport:
             "",
         ]
         lines.extend(f"- {item}" for item in self.technical_summary)
+        if self.cycle_scope:
+            lines.extend(
+                [
+                    "",
+                    "## 高级循环结论适用范围",
+                    "",
+                    "| 项目 | 报告口径 |",
+                    "|---|---|",
+                ]
+            )
+            lines.extend(
+                f"| {name} | {value} |" for name, value in self.cycle_scope
+            )
+        if self.cycle_equivalent_metrics:
+            lines.extend(
+                [
+                    "",
+                    "## 模式专属等效聚合指标",
+                    "",
+                    "| 指标 | 数值/状态 |",
+                    "|---|---|",
+                ]
+            )
+            lines.extend(
+                f"| {name} | {value} |"
+                for name, value in self.cycle_equivalent_metrics
+            )
+            lines.extend(
+                [
+                    "",
+                    "> 上述项目是系统级等效量、配置输入或名义守恒记账，不是该高级拓扑的真实冷媒点位、局部库存或部件性能证明。",
+                ]
+            )
+        if self.calibration_data_requirements:
+            lines.extend(["", "## 升级为真实机组模型所需标定数据", ""])
+            lines.extend(
+                f"- {item}" for item in self.calibration_data_requirements
+            )
         lines.extend(["", "## 关键发现与证据", ""])
         for finding in self.findings:
             lines.extend(
@@ -200,6 +241,639 @@ _SAFETY_INTERVENTION_CODES = frozenset(
     }
 )
 _LOW_FLOW_MEANINGFUL_MARGIN_DROP_K = 0.2
+_SYSTEM_EQUIVALENT_SUPPORT_LEVEL = "system_equivalent"
+
+
+def _uses_system_equivalent_cycle(config: SimulationConfig) -> bool:
+    """Return whether only the system-level thermal/control scope is solved.
+
+    Advanced cycle architectures currently reuse a calibrated reference-cycle
+    envelope to close the liquid-side energy balance.  They deliberately do not
+    publish that reference envelope as topology-resolved pressure or state-point
+    evidence.
+    """
+
+    return (
+        config.cycle.transient_support_level
+        == _SYSTEM_EQUIVALENT_SUPPORT_LEVEL
+    )
+
+
+def _system_equivalent_cycle_status(config: SimulationConfig) -> str:
+    return (
+        "系统级等效模型边界：可评价液体侧温度、流量、控制/保护及等效制冷量和功率趋势；"
+        f"{config.cycle.mode.value} 的独立冷媒库存、真实高低压、过热度、过冷度和循环点位尚未求解"
+    )
+
+
+_SYSTEM_EQUIVALENT_MODE_NAMES = {
+    RefrigerationCycleMode.PARALLEL_DUAL_CIRCUIT: "双独立回路并联",
+    RefrigerationCycleMode.ECONOMIZED_VAPOR_INJECTION: "经济器喷气增焓",
+    RefrigerationCycleMode.CASCADE: "复叠式双回路",
+    RefrigerationCycleMode.AUTO_CASCADE: "自复叠（组分分离）",
+    RefrigerationCycleMode.TRANSCRITICAL_CO2: "R744 跨临界",
+}
+
+_SYSTEM_EQUIVALENT_MODE_SCOPE = {
+    RefrigerationCycleMode.PARALLEL_DUAL_CIRCUIT: (
+        "整机液体侧温度、流量、控制/保护、聚合制冷量与总功率趋势，以及 A/B 两回路名义充注量记账。",
+        "A/B 回路各自的真实压力、质量流量、点位、过热/过冷、独立启停与故障降级能力。",
+    ),
+    RefrigerationCycleMode.ECONOMIZED_VAPOR_INJECTION: (
+        "整机液体侧响应、控制/保护、等效制冷量与功率趋势，以及名义喷气分流的代数闭合。",
+        "真实喷气口 P/T/h、闪蒸罐动态库存/液位、第二节流阀状态、真实喷气增焓和压缩机地图增益。",
+    ),
+    RefrigerationCycleMode.CASCADE: (
+        "整机液体侧响应、控制/保护、聚合制冷量与功率趋势，以及低温级/高温级名义充注量记账。",
+        "两套独立冷媒回路的四压力层级、真实点位、质量流量、级间换热动态和容量匹配。",
+    ),
+    RefrigerationCycleMode.AUTO_CASCADE: (
+        "整机液体侧响应、控制/保护、聚合制冷量与功率趋势，以及总组成和逐组分名义质量闭合。",
+        "分离器局部气液 x/y 组成、逐组分 EOS、支路库存/流量、真实分馏效果和组分迁移。",
+    ),
+    RefrigerationCycleMode.TRANSCRITICAL_CO2: (
+        "整机液体侧响应、控制/保护及系统级等效制冷量与功率趋势；配置高侧设定仅作为代理输入。",
+        "真实跨临界高侧压力、最优压力、气体冷却器 P/T/h 点位、接收器库存，以及喷射器引射过程。",
+    ),
+}
+
+_COMMON_SYSTEM_EQUIVALENT_CALIBRATION_DATA = (
+    "统一时间基准下的液体侧进/出口温度、体积流量、负载功率、环境边界和蒸发器壁温，用于闭合 Q=ρV̇cpΔT 与储热项。",
+    "控制器设定值、PID 输出、压缩机请求/实际转速、EEV/旁通阀命令与反馈、保护阈值和事件时间戳。",
+    "至少覆盖启动、稳定基线、负载阶跃和停机均压的多工况数据；同时记录电功率，不能只用单一温度曲线标定。",
+)
+
+_SYSTEM_EQUIVALENT_MODE_CALIBRATION_DATA = {
+    RefrigerationCycleMode.PARALLEL_DUAL_CIRCUIT: (
+        "A/B 回路各自同步的吸排气 P/T、冷媒质量流量、压缩机转速/电流/功率、EEV 开度与吸气过热度。",
+        "每回路实际充注量、共享蒸发器/冷凝器的分回路流量和 UA、主从轮换及单回路故障隔离记录。",
+    ),
+    RefrigerationCycleMode.ECONOMIZED_VAPOR_INJECTION: (
+        "蒸发支路、喷气支路及压缩机高段的质量流量；喷气口与中间压力节点的 P/T/h。",
+        "闪蒸罐压力、温度、液位/库存，主阀与第二阀开度，经济器两侧进出口温度/流量，以及带喷气压缩机性能地图。",
+    ),
+    RefrigerationCycleMode.CASCADE: (
+        "低温级和高温级各自的吸排气 P/T、冷媒质量流量、压缩机转速/功率、EEV 开度、过热/过冷和实际充注量。",
+        "复叠换热器两侧进出口 P/T/流量、壁温、端差与换热量，外部热沉边界及两级启停协调记录。",
+    ),
+    RefrigerationCycleMode.AUTO_CASCADE: (
+        "总充注量与逐组分初始质量；分离器及各支路随时间变化的气相 y、液相 x、P/T、液位和夹带率。",
+        "富轻/富重支路质量流量与 P/T/h、内部换热器两侧温度/流量/壁温，以及再混合点组成和状态。",
+    ),
+    RefrigerationCycleMode.TRANSCRITICAL_CO2: (
+        "压缩机吸排气与气体冷却器进出口的 P/T/h、R744 质量流量、压缩机转速/电功率及高侧压力控制命令。",
+        "气体冷却器空气/水侧流量和进出口温度、接收器压力/温度/液位；若启用喷射器，还需几何、引射比和效率数据。",
+    ),
+}
+
+
+def _system_equivalent_scope_rows(
+    config: SimulationConfig,
+) -> tuple[tuple[str, str], ...]:
+    mode = config.cycle.mode
+    mode_name = _SYSTEM_EQUIVALENT_MODE_NAMES.get(mode, mode.value)
+    available, unavailable = _SYSTEM_EQUIVALENT_MODE_SCOPE[mode]
+    return (
+        ("所选模式", f"{mode_name}（{mode.value}）"),
+        ("支持级别", "system_equivalent：系统级能量守恒等效，不是拓扑专属冷媒瞬态"),
+        ("可用结论", available),
+        ("不可用结论", unavailable),
+        ("物理判定", "未评价；不得写成物理通过、完整循环点位已验证或真实机组性能合格"),
+    )
+
+
+def _system_equivalent_calibration_requirements(
+    config: SimulationConfig,
+) -> tuple[str, ...]:
+    return (
+        *_COMMON_SYSTEM_EQUIVALENT_CALIBRATION_DATA,
+        *_SYSTEM_EQUIVALENT_MODE_CALIBRATION_DATA[config.cycle.mode],
+    )
+
+
+def _finite_frame_value(frame, column: str, *, peak: bool = False) -> float:
+    if column not in frame:
+        return float("nan")
+    try:
+        values = frame[column].to_numpy(dtype=float)
+    except (TypeError, ValueError):
+        return float("nan")
+    finite_values = values[np.isfinite(values)]
+    if finite_values.size == 0:
+        return float("nan")
+    if peak:
+        return float(np.max(finite_values))
+    return float(finite_values[-1])
+
+
+def _finite_frame_minimum(frame, column: str) -> float:
+    if column not in frame:
+        return float("nan")
+    try:
+        values = frame[column].to_numpy(dtype=float)
+    except (TypeError, ValueError):
+        return float("nan")
+    finite_values = values[np.isfinite(values)]
+    return (
+        float(np.min(finite_values))
+        if finite_values.size
+        else float("nan")
+    )
+
+
+def _summary_or_frame_number(
+    summary: Mapping[str, object],
+    frame,
+    key: str,
+    *,
+    fallback: float = float("nan"),
+    peak: bool = False,
+) -> float:
+    raw = summary.get(key)
+    try:
+        value = float(raw) if raw is not None else float("nan")
+    except (TypeError, ValueError):
+        value = float("nan")
+    if isfinite(value):
+        return value
+    frame_value = _finite_frame_value(frame, key, peak=peak)
+    return frame_value if isfinite(frame_value) else float(fallback)
+
+
+def _summary_or_frame_text(
+    summary: Mapping[str, object],
+    frame,
+    key: str,
+    *,
+    fallback: str,
+) -> str:
+    raw = summary.get(key)
+    if raw is None and key in frame and not frame.empty:
+        raw = frame[key].iloc[-1]
+    text = str(raw).strip() if raw is not None else ""
+    return text or fallback
+
+
+def _result_field_exists(
+    summary: Mapping[str, object],
+    frame,
+    key: str,
+) -> bool:
+    return key in summary or key in frame
+
+
+def _summary_or_frame_flag(
+    summary: Mapping[str, object],
+    frame,
+    key: str,
+) -> str:
+    raw = summary.get(key)
+    if raw is None and key in frame and not frame.empty:
+        raw = frame[key].iloc[-1]
+    return "是" if bool(raw) else "否"
+
+
+def _append_power_metric_if_available(
+    rows: list[tuple[str, str]],
+    summary: Mapping[str, object],
+    frame,
+    label: str,
+    key: str,
+) -> None:
+    value = _summary_or_frame_number(summary, frame, key)
+    if isfinite(value):
+        rows.append((label, f"{value / 1000.0:.3f} kW"))
+
+
+def _format_equivalent_power(value_w: float) -> str:
+    return "不可用（未保存等效功率轨迹）" if not isfinite(value_w) else f"{value_w / 1000.0:.3f} kW"
+
+
+def _format_accounting_mass(value_kg: float) -> str:
+    return "不可用" if not isfinite(value_kg) else f"{value_kg:.4f} kg"
+
+
+def _format_accounting_flow(value_kg_s: float) -> str:
+    return "不可用" if not isfinite(value_kg_s) else f"{value_kg_s:.6f} kg/s"
+
+
+def _system_equivalent_metric_rows(
+    config: SimulationConfig,
+    frame,
+    summary: Mapping[str, object],
+) -> tuple[tuple[str, str], ...]:
+    """Return only auditable aggregate/input metrics for an advanced cycle.
+
+    No pressure, point-state, superheat, subcooling or COP value is admitted here.
+    Fields originating from the reference solve are intentionally ignored.
+    """
+
+    rows: list[tuple[str, str]] = [
+        (
+            "参考求解模式",
+            _summary_or_frame_text(
+                summary,
+                frame,
+                "reference_solver_mode",
+                fallback="未记录",
+            ),
+        ),
+        (
+            "参考物性工质",
+            _summary_or_frame_text(
+                summary,
+                frame,
+                "property_fluid",
+                fallback="未记录",
+            ),
+        ),
+        (
+            "系统等效制冷量峰值",
+            _format_equivalent_power(
+                _finite_frame_value(frame, "evaporator_heat_w", peak=True)
+            ),
+        ),
+        (
+            "系统等效压缩机功率峰值",
+            _format_equivalent_power(
+                _finite_frame_value(frame, "compressor_power_w", peak=True)
+            ),
+        ),
+    ]
+    if _result_field_exists(
+        summary,
+        frame,
+        "equivalent_aggregate_states_topology_resolved",
+    ):
+        rows.append(
+            (
+                "等效聚合状态已按真实拓扑求解",
+                _summary_or_frame_flag(
+                    summary,
+                    frame,
+                    "equivalent_aggregate_states_topology_resolved",
+                ),
+            )
+        )
+    if _result_field_exists(
+        summary,
+        frame,
+        "equivalent_aggregate_state_basis",
+    ):
+        rows.append(
+            (
+                "等效聚合量依据",
+                _summary_or_frame_text(
+                    summary,
+                    frame,
+                    "equivalent_aggregate_state_basis",
+                    fallback="未记录",
+                ),
+            )
+        )
+    mode = config.cycle.mode
+    if mode == RefrigerationCycleMode.PARALLEL_DUAL_CIRCUIT:
+        parallel = config.cycle.parallel_dual_circuit
+        circuit_a = _summary_or_frame_number(
+            summary,
+            frame,
+            "parallel_circuit_a_charge_kg",
+            fallback=parallel.per_circuit_charge_kg,
+        )
+        circuit_b = _summary_or_frame_number(
+            summary,
+            frame,
+            "parallel_circuit_b_charge_kg",
+            fallback=parallel.per_circuit_charge_kg,
+        )
+        closure = _summary_or_frame_number(
+            summary,
+            frame,
+            "parallel_charge_closure_kg",
+            fallback=0.0,
+        )
+        rows.extend(
+            (
+                ("A 回路名义充注记账", _format_accounting_mass(circuit_a)),
+                ("B 回路名义充注记账", _format_accounting_mass(circuit_b)),
+                ("双回路名义充注闭合差", _format_accounting_mass(closure)),
+            )
+        )
+        _append_power_metric_if_available(
+            rows,
+            summary,
+            frame,
+            "双回路等效总制冷能力（末端）",
+            "parallel_equivalent_total_capacity_w",
+        )
+        _append_power_metric_if_available(
+            rows,
+            summary,
+            frame,
+            "A/B 等效制冷能力（末端）A",
+            "parallel_circuit_a_equivalent_capacity_w",
+        )
+        _append_power_metric_if_available(
+            rows,
+            summary,
+            frame,
+            "A/B 等效制冷能力（末端）B",
+            "parallel_circuit_b_equivalent_capacity_w",
+        )
+        _append_power_metric_if_available(
+            rows,
+            summary,
+            frame,
+            "双回路等效总压缩机功率（末端）",
+            "parallel_equivalent_total_compressor_power_w",
+        )
+        _append_power_metric_if_available(
+            rows,
+            summary,
+            frame,
+            "A 回路等效压缩机功率（末端）",
+            "parallel_circuit_a_equivalent_compressor_power_w",
+        )
+        _append_power_metric_if_available(
+            rows,
+            summary,
+            frame,
+            "B 回路等效压缩机功率（末端）",
+            "parallel_circuit_b_equivalent_compressor_power_w",
+        )
+        _append_power_metric_if_available(
+            rows,
+            summary,
+            frame,
+            "能力分配代数闭合差",
+            "parallel_equivalent_capacity_closure_w",
+        )
+        _append_power_metric_if_available(
+            rows,
+            summary,
+            frame,
+            "功率分配代数闭合差",
+            "parallel_equivalent_compressor_power_closure_w",
+        )
+        if _result_field_exists(
+            summary,
+            frame,
+            "parallel_equivalent_allocation_basis",
+        ):
+            rows.append(
+                (
+                    "A/B 等效分配依据",
+                    _summary_or_frame_text(
+                        summary,
+                        frame,
+                        "parallel_equivalent_allocation_basis",
+                        fallback="未记录",
+                    ),
+                )
+            )
+    elif mode == RefrigerationCycleMode.ECONOMIZED_VAPOR_INJECTION:
+        evi = config.cycle.economized_vapor_injection
+        fraction = _summary_or_frame_number(
+            summary,
+            frame,
+            "evi_nominal_injection_fraction",
+            fallback=evi.nominal_injection_fraction,
+        )
+        injection_flow = _summary_or_frame_number(
+            summary,
+            frame,
+            "evi_injection_mass_flow_kg_s",
+        )
+        high_flow = _summary_or_frame_number(
+            summary,
+            frame,
+            "evi_high_stage_mass_flow_kg_s",
+        )
+        closure = _summary_or_frame_number(
+            summary,
+            frame,
+            "evi_mass_flow_closure_kg_s",
+        )
+        rows.extend(
+            (
+                ("名义喷气质量比例（代数输入）", f"{fraction:.1%}"),
+                ("末端等效喷气分流", _format_accounting_flow(injection_flow)),
+                ("末端等效高段合流", _format_accounting_flow(high_flow)),
+                ("名义分流代数闭合差", _format_accounting_flow(closure)),
+            )
+        )
+        for label, key in (
+            ("等效低段压缩机功率（末端）", "evi_equivalent_low_stage_compressor_power_w"),
+            ("等效高段压缩机功率（末端）", "evi_equivalent_high_stage_compressor_power_w"),
+            ("等效总压缩机功率（末端）", "evi_equivalent_total_compressor_power_w"),
+            ("等效分段功率闭合差", "evi_equivalent_stage_power_closure_w"),
+            ("等效中冷排热（末端）", "evi_equivalent_intercooler_heat_rejection_w"),
+            ("等效蒸发器能力（末端）", "evi_equivalent_evaporator_capacity_w"),
+        ):
+            _append_power_metric_if_available(
+                rows,
+                summary,
+                frame,
+                label,
+                key,
+            )
+        if _result_field_exists(
+            summary,
+            frame,
+            "evi_mass_flow_split_topology_resolved",
+        ):
+            rows.append(
+                (
+                    "喷气分流已按真实拓扑求解",
+                    _summary_or_frame_flag(
+                        summary,
+                        frame,
+                        "evi_mass_flow_split_topology_resolved",
+                    ),
+                )
+            )
+    elif mode == RefrigerationCycleMode.CASCADE:
+        cascade = config.cycle.cascade
+        low_charge = _summary_or_frame_number(
+            summary,
+            frame,
+            "cascade_low_stage_charge_kg",
+            fallback=cascade.low_stage_charge_kg,
+        )
+        high_charge = _summary_or_frame_number(
+            summary,
+            frame,
+            "cascade_high_stage_charge_kg",
+            fallback=cascade.high_stage_charge_kg,
+        )
+        closure = _summary_or_frame_number(
+            summary,
+            frame,
+            "cascade_charge_closure_kg",
+            fallback=0.0,
+        )
+        rows.extend(
+            (
+                (
+                    "低温级/高温级配置工质",
+                    f"{cascade.low_stage_refrigerant_name} / {cascade.high_stage_refrigerant_name}",
+                ),
+                ("低温级名义充注记账", _format_accounting_mass(low_charge)),
+                ("高温级名义充注记账", _format_accounting_mass(high_charge)),
+                ("双库存名义充注闭合差", _format_accounting_mass(closure)),
+                (
+                    "配置复叠界面温度/最小端差（代理输入）",
+                    f"{cascade.cascade_interface_temperature_k - 273.15:.2f} °C / {cascade.cascade_approach_k:.2f} K",
+                ),
+            )
+        )
+        for label, key in (
+            ("系统等效蒸发器吸热（末端）", "cascade_equivalent_system_evaporator_heat_w"),
+            ("系统等效总压缩机功率（末端）", "cascade_equivalent_total_compressor_power_w"),
+            ("热沉等效蒸发器能力（末端）", "cascade_equivalent_evaporator_capacity_w"),
+            ("等效冷媒压缩功（末端）", "cascade_equivalent_refrigerant_compression_power_w"),
+            ("等效储热功率（末端）", "cascade_equivalent_thermal_storage_power_w"),
+            ("等效热沉排热（末端）", "cascade_equivalent_heat_sink_rejection_w"),
+            ("等效热沉能量闭合差", "cascade_equivalent_energy_closure_w"),
+        ):
+            _append_power_metric_if_available(
+                rows,
+                summary,
+                frame,
+                label,
+                key,
+            )
+        for label, key in (
+            ("LT/HT 分级功率已解析", "cascade_lt_ht_stage_power_resolved"),
+            ("复叠界面换热已解析", "cascade_interface_heat_resolved"),
+        ):
+            if _result_field_exists(summary, frame, key):
+                rows.append(
+                    (label, _summary_or_frame_flag(summary, frame, key))
+                )
+    elif mode == RefrigerationCycleMode.AUTO_CASCADE:
+        auto = config.cycle.auto_cascade
+        total = _summary_or_frame_number(
+            summary,
+            frame,
+            "auto_cascade_total_charge_kg",
+            fallback=auto.total_charge_kg,
+        )
+        closure = _summary_or_frame_number(
+            summary,
+            frame,
+            "auto_cascade_total_mass_closure_kg",
+            fallback=0.0,
+        )
+        composition = " / ".join(
+            f"{name} {fraction:.1%}"
+            for name, fraction in zip(
+                auto.mixture.components,
+                auto.mixture.overall_mass_fractions,
+                strict=True,
+            )
+        )
+        rows.extend(
+            (
+                ("配置总组成（总质量分数）", composition),
+                ("总充注名义记账", _format_accounting_mass(total)),
+                ("逐组分名义质量闭合差", _format_accounting_mass(closure)),
+                (
+                    "配置分离效率/内部换热 UA（代理输入）",
+                    f"{auto.phase_separator_efficiency:.1%} / {auto.internal_hx_ua_w_k:.1f} W/K",
+                ),
+            )
+        )
+        for index, name in enumerate(auto.mixture.components, start=1):
+            inventory = _summary_or_frame_number(
+                summary,
+                frame,
+                f"auto_cascade_component_{index}_nominal_inventory_kg",
+            )
+            if isfinite(inventory):
+                rows.append(
+                    (
+                        f"{name} 名义组分库存",
+                        _format_accounting_mass(inventory),
+                    )
+                )
+        nominal_closure = _summary_or_frame_number(
+            summary,
+            frame,
+            "auto_cascade_nominal_inventory_closure_kg",
+        )
+        if isfinite(nominal_closure):
+            rows.append(
+                (
+                    "名义组分库存闭合差",
+                    _format_accounting_mass(nominal_closure),
+                )
+            )
+        for label, key in (
+            ("等效压缩机功率（末端）", "auto_cascade_equivalent_compressor_power_w"),
+            ("等效蒸发器能力（末端）", "auto_cascade_equivalent_evaporator_capacity_w"),
+            ("等效冷媒压缩功（末端）", "auto_cascade_equivalent_refrigerant_compression_power_w"),
+            ("等效储热功率（末端）", "auto_cascade_equivalent_thermal_storage_power_w"),
+            ("等效热沉排热（末端）", "auto_cascade_equivalent_heat_sink_rejection_w"),
+            ("等效热沉能量闭合差", "auto_cascade_equivalent_energy_closure_w"),
+        ):
+            _append_power_metric_if_available(
+                rows,
+                summary,
+                frame,
+                label,
+                key,
+            )
+        for label, key in (
+            ("局部气液组成已求解", "auto_cascade_local_composition_solved"),
+            ("内部复叠换热已求解", "auto_cascade_internal_cascade_heat_solved"),
+        ):
+            if _result_field_exists(summary, frame, key):
+                rows.append(
+                    (label, _summary_or_frame_flag(summary, frame, key))
+                )
+    elif mode == RefrigerationCycleMode.TRANSCRITICAL_CO2:
+        co2 = config.cycle.transcritical_co2
+        pressure_solved = bool(
+            summary.get("r744_transcritical_pressure_solved", False)
+        )
+        ejector_solved = bool(summary.get("r744_ejector_solved", False))
+        rows.extend(
+            (
+                (
+                    "配置高侧压力代理（非求解压力）",
+                    f"{co2.high_side_pressure_setpoint_pa / 1.0e6:.3f} MPa(a)",
+                ),
+                (
+                    "配置气体冷却器出口端差（代理输入）",
+                    f"{co2.gas_cooler_outlet_approach_k:.2f} K",
+                ),
+                ("真实跨临界压力已求解", "是" if pressure_solved else "否"),
+                ("喷射器已求解", "是" if ejector_solved else "否"),
+            )
+        )
+        for label, key in (
+            ("等效压缩机功率（末端）", "r744_equivalent_compressor_power_w"),
+            ("等效气体冷却器排热（末端）", "r744_equivalent_gas_cooler_heat_rejection_w"),
+            ("等效气冷器能量闭合差", "r744_equivalent_energy_closure_w"),
+        ):
+            _append_power_metric_if_available(
+                rows,
+                summary,
+                frame,
+                label,
+                key,
+            )
+        for label, key in (
+            ("高侧压力只作参考输入", "r744_high_side_pressure_reference_only"),
+            ("配置高侧设定已施加到真实高侧求解", "r744_high_side_pressure_setpoint_applied"),
+            ("气体冷却器状态已按真实拓扑求解", "r744_gas_cooler_state_topology_resolved"),
+        ):
+            if _result_field_exists(summary, frame, key):
+                rows.append(
+                    (label, _summary_or_frame_flag(summary, frame, key))
+                )
+    return tuple(rows)
 
 
 def _nan_cycle_physical_assessment(
@@ -240,6 +914,12 @@ def assess_cycle_physical_plausibility(
     events supplement sparse saved output, and valve-outlet quality is evaluated
     only while the EEV has positive refrigerant flow.
     """
+
+    if _uses_system_equivalent_cycle(config):
+        return _nan_cycle_physical_assessment(
+            _system_equivalent_cycle_status(config),
+            "attention",
+        )
 
     if frame.empty:
         return _nan_cycle_physical_assessment(
@@ -320,13 +1000,61 @@ def assess_cycle_physical_plausibility(
     sustained_indices = continuous_indices[
         continuous_times >= window_start_s - 1.0e-9
     ]
+    monitor_summary = summary or {}
+
+    # A load step can temporarily pull the condenser outlet below its configured
+    # heat-sink approach and then recover.  Treating the minimum over the whole
+    # preceding 60 s as a *sustained* contradiction made a recovered transient
+    # fail forever.  Use the final post-recovery segment only when it contains a
+    # complete evidence window; otherwise retain the conservative 60 s window.
+    # This changes the observation window, not the configured physical limit.
+    recovery_time_s = float("nan")
+    try:
+        recovery_time_s = float(
+            monitor_summary.get(
+                "first_condenser_approach_recovery_time_s",
+                float("nan"),
+            )
+        )
+    except (TypeError, ValueError):
+        recovery_time_s = float("nan")
+    approach_recovered = bool(
+        monitor_summary.get("condenser_approach_violation_recovered", False)
+    ) and not bool(
+        monitor_summary.get("condenser_approach_violation_active", False)
+    )
+    if approach_recovered and np.isfinite(recovery_time_s):
+        recovered_window_start_s = max(
+            recovery_time_s,
+            window_end_s - _CYCLE_PHYSICAL_WINDOW_S,
+        )
+        recovered_indices = continuous_indices[
+            continuous_times >= recovered_window_start_s - 1.0e-9
+        ]
+        if (
+            recovered_indices.size >= _CYCLE_PHYSICAL_MIN_SAMPLES
+            and float(times[recovered_indices[-1]] - times[recovered_indices[0]])
+            >= _CYCLE_PHYSICAL_MIN_DURATION_S
+        ):
+            sustained_indices = recovered_indices
+            window_start_s = float(times[recovered_indices[0]])
+            post_recovery_window_used = True
+        else:
+            post_recovery_window_used = False
+    else:
+        post_recovery_window_used = False
     window_duration_s = float(times[sustained_indices[-1]] - times[sustained_indices[0]])
 
     condenser_outlet_k = frame["condenser_outlet_temperature_k"].to_numpy(
         dtype=float
     )
-    all_active_approach = condenser_outlet_k[active_indices] - config.ambient_temperature_k
-    sustained_approach = condenser_outlet_k[sustained_indices] - config.ambient_temperature_k
+    condenser_sink_temperature_k = config.effective_condenser_sink_temperature_k
+    all_active_approach = (
+        condenser_outlet_k[active_indices] - condenser_sink_temperature_k
+    )
+    sustained_approach = (
+        condenser_outlet_k[sustained_indices] - condenser_sink_temperature_k
+    )
 
     transient_minimum_superheat_k = float("nan")
     sustained_minimum_superheat_k = float("nan")
@@ -400,7 +1128,6 @@ def assess_cycle_physical_plausibility(
 
     transient_minimum_condenser_approach_k = float(np.nanmin(all_active_approach))
     sustained_minimum_condenser_approach_k = float(np.nanmin(sustained_approach))
-    monitor_summary = summary or {}
 
     def finite_summary_value(key: str) -> float:
         try:
@@ -420,7 +1147,10 @@ def assess_cycle_physical_plausibility(
     monitored_sustained_approach_k = finite_summary_value(
         "control_event_sustained_minimum_condenser_approach_k"
     )
-    if np.isfinite(monitored_sustained_approach_k):
+    if (
+        np.isfinite(monitored_sustained_approach_k)
+        and not post_recovery_window_used
+    ):
         sustained_minimum_condenser_approach_k = min(
             sustained_minimum_condenser_approach_k,
             monitored_sustained_approach_k,
@@ -1068,6 +1798,20 @@ def assess_result(
             summary=result.summary,
         )
     )
+    if (
+        not incomplete
+        and config.cycle.mode.value == "two_stage_compression"
+        and cycle_physical.passed is True
+    ):
+        cycle_physical = replace(
+            cycle_physical,
+            status=(
+                "集总双级模型内部物理门槛已检查；有限中间库存及两级动态已纳入，"
+                "但未经实测标定的完整机组物理一致性不可判定"
+            ),
+            level="attention",
+            passed=None,
+        )
     event_codes = {event.code for event in result.events}
     model_state_limited = bool(
         event_codes
@@ -1314,6 +2058,13 @@ def assess_result(
             )
             numerical_quality_level = "risk"
             numerical_quality_passed = False
+        elif incomplete:
+            numerical_quality_status = (
+                "部分轨迹数值闭合在已保存窗口内未超限；"
+                "完整工况数值质量不可判定"
+            )
+            numerical_quality_level = "incomplete"
+            numerical_quality_passed = None
         else:
             numerical_quality_status = (
                 "数值质量通过：终态守恒、投影前误差与投影修正量均在限值内"
@@ -1354,6 +2105,22 @@ def build_technical_report(
     control_node_name = "水箱" if config.tank.in_loop else "回路供液"
     control_temperature_name = f"{control_node_name}温度"
     frame = result.time_series
+    system_equivalent_cycle = _uses_system_equivalent_cycle(config)
+    cycle_scope = (
+        _system_equivalent_scope_rows(config)
+        if system_equivalent_cycle
+        else ()
+    )
+    cycle_equivalent_metrics = (
+        _system_equivalent_metric_rows(config, frame, result.summary)
+        if system_equivalent_cycle
+        else ()
+    )
+    calibration_data_requirements = (
+        _system_equivalent_calibration_requirements(config)
+        if system_equivalent_cycle
+        else ()
+    )
     incomplete = result_is_incomplete(result)
     event_time_s = resolved_result_event_time_s(result, spec)
     assessment = assess_result(
@@ -1375,6 +2142,20 @@ def build_technical_report(
             summary=result.summary,
         )
     )
+    if (
+        not incomplete
+        and config.cycle.mode.value == "two_stage_compression"
+        and cycle_physical.passed is True
+    ):
+        cycle_physical = replace(
+            cycle_physical,
+            status=(
+                "集总双级模型内部物理门槛已检查；有限中间库存及两级动态已纳入，"
+                "但未经实测标定的完整机组物理一致性不可判定"
+            ),
+            level="attention",
+            passed=None,
+        )
     scenario_name = scenario_display_name(batch.scenario_id)
     if selected_label == scenario_name:
         title = f"{scenario_name}工况｜仿真解读报告"
@@ -1391,6 +2172,9 @@ def build_technical_report(
                 f"求解器诊断：{result.diagnostics.message}",
                 "先处理物性或求解失败，再重新运行并生成报告。",
             ),
+            cycle_scope=cycle_scope,
+            cycle_equivalent_metrics=cycle_equivalent_metrics,
+            calibration_data_requirements=calibration_data_requirements,
             findings=(
                 ReportFinding(
                     "incomplete",
@@ -1434,8 +2218,12 @@ def build_technical_report(
     flow_ratio = _flow_ratio(frame, config)
     minimum_flow_ratio = float(np.nanmin(flow_ratio))
     minimum_freeze_margin_k = float(frame["freeze_margin_k"].min())
-    minimum_low_pressure_pa = float(frame["low_pressure_pa"].min())
-    maximum_high_pressure_pa = float(frame["high_pressure_pa"].max())
+    minimum_low_pressure_pa = _finite_frame_minimum(frame, "low_pressure_pa")
+    maximum_high_pressure_pa = _finite_frame_value(
+        frame,
+        "high_pressure_pa",
+        peak=True,
+    )
     start_tank_k = float(frame["tank_temperature_k"].iloc[0])
     end_tank_k = float(frame["tank_temperature_k"].iloc[-1])
     end_time_s = float(frame["time_s"].iloc[-1])
@@ -1467,7 +2255,13 @@ def build_technical_report(
         or event_codes & {"low_flow_warning", "freeze_warning"}
         or model_state_limited
     )
-    if incomplete:
+    if incomplete and assessment.numerical_quality_passed is False:
+        verdict = (
+            "数值质量门禁停止：仅保留门禁前部分轨迹；"
+            "完整 KPI 不可判定"
+        )
+        verdict_level = "risk"
+    elif incomplete:
         verdict = "轨迹不完整：完整 KPI 不可判定"
         verdict_level = "incomplete"
     elif load_step_assessment is not None and not load_step_assessment.trial_valid:
@@ -1553,9 +2347,36 @@ def build_technical_report(
             f"{config.tank.active_volume_m3 * 1000.0:g} L；"
             "已旁通水箱的环境 UA 不参与能量边界。"
         )
+    condenser_sink_summary = (
+        "冷凝器外部热汇："
+        f"{float(units.temperature_from_k(config.effective_condenser_sink_temperature_k)):.2f} "
+        f"{units.temperature}；"
+        + (
+            "独立于水箱环境温度，属于本次设备边界条件。"
+            if config.condenser_sink_temperature_k is not None
+            else "跟随系统环境温度。"
+        )
+    )
+    pressure_summary = (
+        "该高级循环仅作系统级等效求解，真实制冷剂高低压与循环点位不发布。"
+        if system_equivalent_cycle
+        else (
+            (
+                f"失败前保存样本已观测低压最低 {minimum_pressure:.3f}、"
+                f"高压峰值 {maximum_pressure:.3f} {units.pressure}；"
+                "这不是完整工况压力 KPI。"
+            )
+            if incomplete
+            else (
+                f"低压最低 {minimum_pressure:.3f}、高压最高 {maximum_pressure:.3f} "
+                f"{units.pressure}。"
+            )
+        )
+    )
     technical_summary = (
         f"仿真内阈值判定：{verdict}。",
         topology_summary,
+        condenser_sink_summary,
         f"数值轨迹完整性：{assessment.trajectory_status}。",
         f"场景目标达成度：{assessment.goal_status}。",
         f"保护观察：{assessment.protection_status}。",
@@ -1572,10 +2393,13 @@ def build_technical_report(
         ),
         (
             f"最低冻结裕量 {freeze_margin:.2f} {units.temperature_delta_label}，"
-            f"最低流量比 {minimum_flow_ratio:.1%}，高压峰值 "
-            f"{maximum_pressure:.3f} {units.pressure}。{protection_note}"
+            f"最低流量比 {minimum_flow_ratio:.1%}；{pressure_summary}{protection_note}"
         ),
     )
+    if system_equivalent_cycle:
+        technical_summary += (
+            _system_equivalent_cycle_status(config) + "。",
+        )
     if load_step_assessment is not None:
         if load_step_assessment.trial_valid:
             response_text = (
@@ -1615,25 +2439,43 @@ def build_technical_report(
         "eev_outlet_enthalpy_j_kg",
         "compressor_path_active",
     }
-    cycle_point_available = cycle_point_columns.issubset(frame.columns)
+    cycle_point_available = (
+        not system_equivalent_cycle
+        and cycle_point_columns.issubset(frame.columns)
+    )
 
-    if load_step_assessment is not None and not load_step_assessment.trial_valid:
+    load_step_new_steady_limit = bool(
+        load_step_assessment is not None
+        and load_step_assessment.trial_valid
+        and load_step_assessment.new_steady_state_passed is not True
+    )
+    if incomplete:
+        temperature_evidence = (
+            f"失败前保存窗口观察到的温差峰值为 {peak_error:.2f} "
+            f"{units.temperature_delta_label}；完整工况峰值、IAE 与恢复时间均不可判定。"
+        )
+        temperature_implication = (
+            "轨迹提前终止，这些数值只用于定位失败前状态，不能作为完整工况 KPI。"
+        )
+    elif load_step_assessment is not None and not load_step_assessment.trial_valid:
         temperature_evidence = (
             f"轨迹观察到的峰值温差为 {peak_error:.2f} "
             f"{units.temperature_delta_label}；由于负载阶跃试验无效，IAE 与恢复时间已屏蔽。"
         )
-    if (
-        load_step_assessment is not None
-        and load_step_assessment.trial_valid
-        and load_step_assessment.new_steady_state_passed is not True
-    ):
-        limitations.insert(
-            0,
-            f"本次负载阶跃尚未通过末端新热平衡门槛；{control_temperature_name}短时带内、峰值回落或 IAE 较小均不能单独证明持续制冷能力，也不能发布稳态 EEV 选型结论。",
+        temperature_implication = (
+            "这是试验条件诊断，不是机组负载响应性能不合格；"
+            "不得据此评价 PID、恢复时间或 EEV 选型。"
+        )
+    elif load_step_new_steady_limit:
+        temperature_evidence = (
+            f"{control_node_name}从 {start_temperature:.2f} 变化到 {end_temperature:.2f} "
+            f"{units.temperature}；峰值温差为 {peak_error:.2f} "
+            f"{units.temperature_delta_label}，IAE 为 {iae:.2f} {units.iae_label}；"
+            "末端新热平衡门槛尚未通过。"
         )
         temperature_implication = (
-            "这是初始化/试验条件诊断，不是机组负载响应性能不合格；"
-            "不得据此评价 PID、恢复时间或 EEV 选型。"
+            "短时响应与 IAE 可描述当前观察窗口，但不能单独证明持续制冷能力，"
+            "也不能发布稳态 EEV 选型结论。"
         )
     else:
         temperature_evidence = (
@@ -1656,13 +2498,31 @@ def build_technical_report(
         ),
         ReportFinding(
             "risk" if threshold_risk or trip_event else ("attention" if warning_signal else "within"),
-            "流量、冻结与压力裕量",
+            (
+                "流量与冻结裕量（制冷剂压力未判定）"
+                if system_equivalent_cycle
+                else "流量、冻结与压力裕量"
+            ),
             (
                 f"最低流量比 {minimum_flow_ratio:.1%}（警告/跳机比 "
                 f"{config.protection.flow_warning_ratio:.0%}/{config.protection.flow_trip_ratio:.0%}）；"
                 f"最低冻结裕量 {freeze_margin:.2f} {units.temperature_delta_label}；"
-                f"低压最低 {minimum_pressure:.3f}、高压最高 {maximum_pressure:.3f} "
-                f"{units.pressure}。"
+                + (
+                    "高级循环的真实高低压未由当前系统级等效模型求解。"
+                    if system_equivalent_cycle
+                    else (
+                        (
+                            f"失败前保存样本已观测低压最低 {minimum_pressure:.3f}、"
+                            f"高压峰值 {maximum_pressure:.3f} {units.pressure}；"
+                            "完整工况压力 KPI 不可判定。"
+                        )
+                        if incomplete
+                        else (
+                            f"低压最低 {minimum_pressure:.3f}、高压最高 {maximum_pressure:.3f} "
+                            f"{units.pressure}。"
+                        )
+                    )
+                )
             ),
             protection_note,
         ),
@@ -1672,9 +2532,19 @@ def build_technical_report(
                 if incomplete or assessment.numerical_quality_passed is None
                 else ("risk" if assessment.numerical_quality_passed is False else "within")
             ),
-            "求解完整性与数值诊断",
             (
-                f"求解器 {result.diagnostics.method}；质量漂移 "
+                "参考包络与系统能量的数值诊断"
+                if system_equivalent_cycle
+                else "求解完整性与数值诊断"
+            ),
+            (
+                f"求解器 {result.diagnostics.method}；"
+                + (
+                    "下列质量漂移属于内部参考包络，不是所选高级拓扑的独立冷媒库存守恒验收；"
+                    if system_equivalent_cycle
+                    else ""
+                )
+                + "质量漂移 "
                 f"{100.0 * result.diagnostics.mass_drift_fraction:.4f}%，能量残差 "
                 f"{100.0 * result.diagnostics.energy_residual_fraction:.3f}%；"
                 f"投影前最大质量/能量误差 "
@@ -1689,10 +2559,153 @@ def build_technical_report(
             (
                 "数值质量超限，本工况不能用于工程判定；请先处理守恒或充注量闭合问题。"
                 if assessment.numerical_quality_passed is False
-                else "这些是本次短时数值闭合指标，不替代一小时守恒、网格/容差收敛或实测验证。"
+                else (
+                    "已保存的失败前窗口内未发现数值验收项超限；"
+                    "由于轨迹未到达请求终点，完整工况数值质量仍不可判定。"
+                    if incomplete
+                    else (
+                        "这些只证明参考包络与系统级等效能量计算的本次短时数值闭合；"
+                        "不证明所选高级拓扑的冷媒质量守恒、物理一致性或完整循环点位。"
+                        if system_equivalent_cycle
+                        else "这些是本次短时数值闭合指标，不替代一小时守恒、网格/容差收敛或实测验证。"
+                    )
+                )
             ),
         ),
     ]
+    if system_equivalent_cycle:
+        scope_values = dict(cycle_scope)
+        metric_evidence = "；".join(
+            f"{name}：{value}" for name, value in cycle_equivalent_metrics
+        )
+        findings[0:0] = [
+            ReportFinding(
+                "attention",
+                "高级循环系统级等效运行边界与结论适用范围",
+                (
+                    f"模式：{scope_values['所选模式']}；支持级别：{scope_values['支持级别']}。"
+                    f"可用结论：{scope_values['可用结论']}"
+                ),
+                (
+                    f"不可用结论：{scope_values['不可用结论']}"
+                    f"物理判定：{scope_values['物理判定']}。"
+                ),
+            ),
+            ReportFinding(
+                "informational",
+                "模式专属等效聚合指标",
+                metric_evidence,
+                (
+                    "这些字段只用于系统趋势、配置追溯或名义守恒记账；"
+                    "reference_* 压力/点位和内部参考质量流不得改名为真实高级循环测点。"
+                ),
+            ),
+            ReportFinding(
+                "attention",
+                "升级为真实机组模型所需标定数据",
+                "；".join(calibration_data_requirements),
+                (
+                    "只有在拓扑专属状态方程、独立库存和这些同步实测数据同时具备后，"
+                    "才可评价真实压力、COP、充注量分配、部件选型与保护定值。"
+                ),
+            ),
+        ]
+    if config.cycle.mode.value == "two_stage_compression":
+        stage_columns = (
+            "time_s",
+            "compressor_path_active",
+            "low_stage_compressor_power_w",
+            "high_stage_compressor_power_w",
+            "intercooler_heat_rejection_w",
+            "intermediate_pressure_pa",
+            "low_stage_refrigerant_mass_flow_kg_s",
+            "high_stage_refrigerant_mass_flow_kg_s",
+        )
+        valid_stage_indices = np.asarray([], dtype=int)
+        if all(column in frame for column in stage_columns):
+            try:
+                active_values = frame["compressor_path_active"].to_numpy(dtype=float)
+                stage_values = {
+                    column: frame[column].to_numpy(dtype=float)
+                    for column in stage_columns
+                    if column != "compressor_path_active"
+                }
+            except (TypeError, ValueError):
+                active_values = np.full(len(frame), np.nan, dtype=float)
+                stage_values = {}
+            if stage_values:
+                valid_stage_sample = np.isfinite(active_values) & np.isclose(
+                    active_values,
+                    1.0,
+                    rtol=0.0,
+                    atol=0.0,
+                )
+                for values in stage_values.values():
+                    valid_stage_sample &= np.isfinite(values)
+                valid_stage_sample &= (
+                    stage_values["low_stage_compressor_power_w"] > 0.0
+                )
+                valid_stage_sample &= (
+                    stage_values["high_stage_compressor_power_w"] > 0.0
+                )
+                valid_stage_sample &= (
+                    stage_values["low_stage_refrigerant_mass_flow_kg_s"]
+                    > _REFRIGERANT_FLOW_EPS_KG_S
+                )
+                valid_stage_sample &= (
+                    stage_values["high_stage_refrigerant_mass_flow_kg_s"]
+                    > _REFRIGERANT_FLOW_EPS_KG_S
+                )
+                valid_stage_indices = np.flatnonzero(valid_stage_sample)
+
+        if valid_stage_indices.size:
+            stage_index = int(valid_stage_indices[-1])
+            stage_row = frame.iloc[stage_index]
+            stage_time = float(units.time_from_s(float(stage_row["time_s"])))
+            low_stage_power_kw = (
+                float(stage_row["low_stage_compressor_power_w"]) / 1000.0
+            )
+            high_stage_power_kw = (
+                float(stage_row["high_stage_compressor_power_w"]) / 1000.0
+            )
+            intercooler_heat_kw = (
+                float(stage_row["intercooler_heat_rejection_w"]) / 1000.0
+            )
+            intermediate_pressure_display = float(
+                units.pressure_from_pa(float(stage_row["intermediate_pressure_pa"]))
+            )
+            stage_sample_label = (
+                "失败前末次有效压缩路径样本"
+                if incomplete
+                else "末次有效压缩路径样本"
+            )
+            stage_evidence = (
+                f"{stage_sample_label}（t={stage_time:.3f} {units.time}）的一级/二级压缩功分别为 "
+                f"{low_stage_power_kw:.3f}/{high_stage_power_kw:.3f} kW，中冷器排热 "
+                f"{intercooler_heat_kw:.3f} kW，中间压力 "
+                f"{intermediate_pressure_display:.3f} {units.pressure}。"
+            )
+            stage_level = "incomplete" if incomplete else "attention"
+        else:
+            stage_evidence = (
+                "保存轨迹中没有同时具备有效冷媒流量、正的两级压缩功、"
+                "中冷排热和中间压力的双级压缩路径样本；分级运行证据不可判定。"
+            )
+            stage_level = "incomplete"
+        findings.insert(
+            0,
+            ReportFinding(
+                stage_level,
+                "双级压缩架构与证据等级",
+                stage_evidence,
+                (
+                    "这些量来自有限中间控制体的质量/能量守恒：p_i、h_i 为连续状态，"
+                    "M_i、U_i 由状态与配置容积计算；两级质量流与转速惯性分别求解，"
+                    "停机按高压→中压→低压路径均压。它仍是集总缩减模型，不能证明真实"
+                    "容器几何、闪蒸罐/EVI、级间管路压降或厂家压缩机地图性能。"
+                ),
+            ),
+        )
     if load_step_assessment is not None:
         trial = load_step_assessment
         baseline_evidence = (
@@ -1958,7 +2971,7 @@ def build_technical_report(
                     f"EEV 阀前后最大温降 {maximum_valve_drop:.2f} "
                     f"{units.temperature_delta_label}。节流前后最大比焓差 "
                     f"{maximum_isenthalpic_error:.6g} {units.enthalpy_axis_label}；"
-                    f"全过程冷凝出口相对环境最低温差 {transient_approach}，"
+                    f"全过程冷凝出口相对外部热汇最低温差 {transient_approach}，"
                     f"全过程最低过热度 {transient_superheat}，"
                     f"有冷媒流量时最低过冷度 {minimum_subcool}。持续运行评估窗口 "
                     f"{window_evidence}：冷凝出口最低温差 {sustained_approach}，"
@@ -1977,12 +2990,12 @@ def build_technical_report(
                     )
                     if cycle_physical.passed is False
                     else (
-                        "循环物理字段或连续运行窗口不足，不能用启动极值替代稳定循环判定。"
-                        if cycle_physical.passed is None
+                        "启动瞬态端差曾越界，但持续运行窗口已经恢复；"
+                        "该瞬态保留为控制与模型证据，完整机组的实机一致性仍因未标定而不可判定。"
+                        if cycle_physical.transient_excursion_recovered
                         else (
-                            "启动瞬态曾触及物理门槛，但连续运行窗口已经恢复；"
-                            "将瞬态保留为控制与保护证据，不再误判为持续循环矛盾。"
-                            if cycle_physical.transient_excursion_recovered
+                            "循环物理字段或连续运行窗口不足，不能用启动极值替代稳定循环判定。"
+                            if cycle_physical.passed is None
                             else (
                                 "持续运行点位满足当前环境温差、阀后闪蒸和过热度门槛；"
                                 "它们仍是零维集总状态重建，不是现场传感器或厂家性能曲线。"
@@ -2094,6 +3107,17 @@ def build_technical_report(
         "图表和报告来自已保存状态样本；显示单位转换不会修改 SI 原始结果或重新求解。",
         "EEV 阀后/蒸发器入口状态在保存节点按低压与阀前比焓进行 P-H 等焓重建。",
     )
+    if config.cycle.mode.value == "two_stage_compression":
+        methods += (
+            "双级模式设置有限、均匀混合的中间冷媒控制体：以 p_i/h_i 为积分坐标，"
+            "由质量和内能守恒得到 M_i/U_i；两级质量流及转速惯性分别求解。"
+            "几何平均压力乘配置倍率只作为两级转速协调目标，停机按高压→中压→低压路径均压。",
+        )
+    if system_equivalent_cycle:
+        methods += (
+            "高级循环采用系统级能量守恒等效运行：参考循环只提供制冷能力/功率包络，"
+            "原始循环模式身份、控制和保护参数保留；参考压力与点位仅保存在 reference_* 字段。",
+        )
     limitations = [
         "模型参数为合成示例，尚未用真实机组数据完成容量、压力或动态响应标定。",
         "蒸发器/冷凝器区段是固定维经验比例，不是真实拓扑切换、几何长度或 CFD 空间场。",
@@ -2102,6 +3126,18 @@ def build_technical_report(
         "制冷循环点位采用零容积连接，不含吸排气管热漏或换热器分布式压降；相邻接口重合属于模型定义。",
         "压缩机无冷媒流量时的吸排气状态不代表实际流动测点，页面曲线会主动断开。",
     ]
+    if config.cycle.mode.value == "two_stage_compression":
+        limitations.insert(
+            0,
+            "双级模式虽已包含有限集总中间库存、两级独立质量流/转速惯性及高→中→低停机均压，"
+            "但不含真实中间容器或中冷器几何、闪蒸罐/EVI、级间管路压降、逐级独立启停/保护、"
+            "厂家压缩机地图或实测标定；不得据此完成真实机组选型与稳定性验收。",
+        )
+    if system_equivalent_cycle:
+        limitations.insert(
+            0,
+            "当前高级循环只完成系统级等效动态，不含拓扑专属冷媒状态方程；真实高低压、循环点位、过热度、过冷度、充注量分配与部件选型均不可判定。",
+        )
     if not config.tank.in_loop:
         limitations.insert(
             0,
@@ -2113,6 +3149,11 @@ def build_technical_report(
         limitations.insert(
             0,
             "本次负载阶跃未通过试验有效性门槛；IAE、恢复时间与 EEV 开度/选型结论均已屏蔽，这不代表机组性能不合格。",
+        )
+    if load_step_new_steady_limit:
+        limitations.insert(
+            0,
+            f"本次负载阶跃尚未通过末端新热平衡门槛；{control_temperature_name}短时带内、峰值回落或 IAE 较小均不能单独证明持续制冷能力，也不能发布稳态 EEV 选型结论。",
         )
     if not config.protection.enabled:
         limitations.insert(0, "本工况明确关闭保护，仅用于仿真分析，不能据此建议绕过真实保护。")
@@ -2128,6 +3169,10 @@ def build_technical_report(
         )
 
     recommendations: list[str] = []
+    if system_equivalent_cycle:
+        recommendations.append(
+            "若要评价该高级拓扑的压力、状态点、COP 或部件选型，应补建独立冷媒库存、拓扑专属换热/节流状态，并用实机数据标定后再计算。"
+        )
     if incomplete:
         recommendations.append("先查看求解器消息、物性有效范围和失败时刻，再重新运行工况。")
     if load_step_assessment is not None and not load_step_assessment.trial_valid:
@@ -2195,12 +3240,16 @@ def build_technical_report(
         "厂家高低压、防冻和最小开停阈值与当前合成配置是否一致？",
         "在更长时长和更严容差下，主要 KPI 是否保持收敛？",
     )
+    pressure_metric_value = (
+        "不发布（系统级等效未求解真实压力）"
+        if system_equivalent_cycle
+        else _format_number(maximum_pressure, units.pressure, 3)
+    )
     if incomplete:
         metrics = (
             ("仿真内判定", verdict),
             ("部分轨迹最大温差", _format_number(peak_error, units.temperature_delta_label)),
             ("部分轨迹最低冻结裕量", _format_number(freeze_margin, units.temperature_delta_label)),
-            ("部分轨迹最高高压", _format_number(maximum_pressure, units.pressure, 3)),
             ("部分轨迹最低流量比", f"{minimum_flow_ratio:.1%}"),
             ("恢复时间", "不可判定"),
         )
@@ -2211,7 +3260,7 @@ def build_technical_report(
             ("IAE", "不发布（试验无效）"),
             ("恢复时间", "不发布（试验无效）"),
             ("EEV 开度结论", "不发布（试验无效）"),
-            ("最高高压", _format_number(maximum_pressure, units.pressure, 3)),
+            ("真实最高高压", pressure_metric_value),
         )
     else:
         metrics = (
@@ -2239,7 +3288,7 @@ def build_technical_report(
                 else ()
             ),
             ("最低冻结裕量", _format_number(freeze_margin, units.temperature_delta_label)),
-            ("最高高压", _format_number(maximum_pressure, units.pressure, 3)),
+            ("真实最高高压", pressure_metric_value),
             ("最低流量比", f"{minimum_flow_ratio:.1%}"),
             (
                 "恢复时间",
@@ -2258,6 +3307,9 @@ def build_technical_report(
         verdict=verdict,
         selected_label=selected_label,
         technical_summary=technical_summary,
+        cycle_scope=cycle_scope,
+        cycle_equivalent_metrics=cycle_equivalent_metrics,
+        calibration_data_requirements=calibration_data_requirements,
         findings=tuple(findings),
         metric_definitions=metric_definitions,
         methods=methods,

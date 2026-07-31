@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "liquid-cooling-dynamic-sim"
-version = "0.1.0"
+version = "1.0"
 description = "Control-oriented transient liquid-cooling and vapor-compression simulator"
 requires-python = ">=3.12"
 dependencies = [

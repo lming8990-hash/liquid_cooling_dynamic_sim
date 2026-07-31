@@ -197,6 +197,7 @@ class _ComparisonField:
 
 
 _PRESET_COMPARISON_FIELDS: tuple[_ComparisonField, ...] = (
+    _ComparisonField("制冷循环架构", "cycle.mode"),
     _ComparisonField("冷媒", "refrigerant.name"),
     _ComparisonField("冷媒充注量", "refrigerant.charge_kg", "kg"),
     _ComparisonField("低压侧管路容积", "refrigerant.low_line_volume_m3", "L", 1000.0),

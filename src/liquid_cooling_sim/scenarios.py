@@ -11,6 +11,9 @@ import pandas as pd
 
 from .config import ScenarioId, SimulationConfig
 from .engine import (
+    PRE_PROJECTION_ENERGY_LIMIT_FRACTION,
+    PRE_PROJECTION_MASS_LIMIT_FRACTION,
+    PROJECTION_CORRECTION_NORM_LIMIT,
     ScenarioSpec,
     SimulationEngine,
     SimulationResult,
@@ -79,9 +82,6 @@ LOAD_STEP_STEADY_MIN_VALID_CYCLE_FRACTION = 0.95
 MASS_DRIFT_LIMIT_FRACTION = 1.0e-4
 ENERGY_RESIDUAL_LIMIT_FRACTION = 2.0e-3
 CHARGE_ERROR_LIMIT_FRACTION = 2.0e-4
-PRE_PROJECTION_MASS_LIMIT_FRACTION = 2.0e-4
-PRE_PROJECTION_ENERGY_LIMIT_FRACTION = 2.0e-3
-PROJECTION_CORRECTION_NORM_LIMIT = 1.0e-2
 
 
 # These are deliberately scenario-local low-temperature demonstrations, not
@@ -330,9 +330,17 @@ def build_scenario_specs(config: SimulationConfig, scenario_id: ScenarioId) -> l
         ]
     if scenario_id == ScenarioId.LOW_FLOW_FREEZE:
         refrigerant_key = _canonical_refrigerant_name(config.refrigerant.name)
-        low_temperature_preset = _LOW_FLOW_LOW_TEMPERATURE_PRESETS.get(
-            refrigerant_key
-        )
+        # An independent R134a/R410A low-temperature preset represents a
+        # single reference circuit.  Applying it to a cascade, parallel,
+        # auto-cascade, EVI or transcritical architecture would silently replace
+        # the requested topology and its configured inventories.  Keep those
+        # modes on their own system-equivalent configuration instead.
+        if config.cycle.transient_support_level == "system_equivalent":
+            low_temperature_preset = None
+        else:
+            low_temperature_preset = _LOW_FLOW_LOW_TEMPERATURE_PRESETS.get(
+                refrigerant_key
+            )
         if low_temperature_preset is None:
             preset_id = None
             charge_override_kg = None
@@ -689,7 +697,7 @@ def _terminal_load_step_steady_state(
     condenser_outlet_margin_k = float(
         np.min(
             window["condenser_outlet_temperature_k"]
-            - config.ambient_temperature_k
+            - config.effective_condenser_sink_temperature_k
         )
     )
     minimum_superheat_k = float(np.min(window["superheat_k"]))
@@ -1379,6 +1387,8 @@ class ScenarioRunner:
                 run_status = "incomplete_partial_diagnostic"
             elif load_step_assessment is not None and not load_step_assessment.trial_valid:
                 run_status = "invalid_load_step_trial"
+            elif run_assessment.numerical_quality_passed is False:
+                run_status = "completed_numerical_quality_failed"
             elif physical_plausibility_passed is False:
                 run_status = "completed_physical_plausibility_failed"
             elif model_state_limited:
@@ -1398,6 +1408,15 @@ class ScenarioRunner:
                     "success": result.diagnostics.success,
                     "completed": not incomplete,
                     "model_state_limit_active": model_state_limited,
+                    "numerical_quality_passed": (
+                        run_assessment.numerical_quality_passed
+                    ),
+                    "numerical_quality_status": (
+                        run_assessment.numerical_quality_status
+                    ),
+                    "numerical_quality_level": (
+                        run_assessment.numerical_quality_level
+                    ),
                     "physical_plausibility_passed": (
                         physical_plausibility_passed
                     ),

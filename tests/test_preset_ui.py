@@ -50,6 +50,29 @@ class WholeSystemPresetAppTests(unittest.TestCase):
                     )
                 selector = by_label(app.selectbox, "选择整机参数预设")
 
+    def test_r744_general_boundary_copy_does_not_claim_system_equivalent_mode(self) -> None:
+        app = AppTest.from_file("app.py", default_timeout=30).run()
+        by_label(app.selectbox, "选择整机参数预设").set_value(
+            PresetId.R744_MEG40_SUBCRITICAL_PROPERTY_ONLY_V1.value
+        )
+        by_label(app.button, "加载完整预设").click().run()
+
+        warnings = [item.value for item in app.warning]
+        self.assertTrue(
+            any(
+                "当前 R744 配置仅使用亚临界冷凝参考包络，不支持跨临界压力解。"
+                in message
+                for message in warnings
+            )
+        )
+        self.assertFalse(
+            any(
+                "当前系统级等效仅使用亚临界冷凝参考包络"
+                in message
+                for message in warnings
+            )
+        )
+
     def test_r744_button_loads_carbon_dioxide_subcritical_candidate(self) -> None:
         app = AppTest.from_file("app.py", default_timeout=30).run()
         by_label(app.selectbox, "选择整机参数预设").set_value(
@@ -65,6 +88,30 @@ class WholeSystemPresetAppTests(unittest.TestCase):
             load_preset(PresetId.R744_MEG40_SUBCRITICAL_PROPERTY_ONLY_V1),
         )
         self.assertEqual(stored.refrigerant.name, "R744")
+
+    def test_customized_r744_keeps_source_preset_when_widget_state_is_cleaned(self) -> None:
+        app = AppTest.from_file("app.py", default_timeout=30).run()
+        preset_id = PresetId.R744_MEG40_SUBCRITICAL_PROPERTY_ONLY_V1
+        by_label(app.selectbox, "选择整机参数预设").set_value(preset_id.value)
+        by_label(app.button, "加载完整预设").click().run()
+
+        customized = SimulationConfig.model_validate_json(
+            app.session_state["config_json"]
+        )
+        customized.ambient_temperature_k += 1.0
+        app.session_state["config_json"] = customized.model_dump_json()
+        by_label(app.button, "时序曲线").click().run()
+        self.assertFalse(
+            any(item.label == "选择整机参数预设" for item in app.selectbox)
+        )
+        by_label(app.button, "整机参数").click().run()
+
+        self.assertEqual(app.exception, [])
+        self.assertEqual(
+            app.session_state["_whole_system_preset_selector"],
+            preset_id.value,
+        )
+        self.assertTrue(any("自定义或已修改" in item.value for item in app.warning))
 
     def test_r410a_button_atomically_loads_hidden_calibration_fields(self) -> None:
         app = AppTest.from_file("app.py", default_timeout=30).run()

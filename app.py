@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from html import escape
 from importlib import metadata
+from math import isfinite
 import platform
 from uuid import uuid4
 
@@ -14,6 +15,13 @@ import pandas as pd
 import streamlit as st
 from pydantic import ValidationError
 
+from liquid_cooling_sim.analysis_charts import (
+    COMPARISON_METRIC_LABELS,
+    batch_case_comparison_figure,
+    cycle_ph_figure,
+    instantaneous_energy_flow_figure,
+    protection_margin_heatmap_figure,
+)
 from liquid_cooling_sim.charts import (
     CYCLE_POINT_COMPONENT_LABELS,
     CYCLE_POINT_PARAMETER_LABELS,
@@ -29,13 +37,26 @@ from liquid_cooling_sim.charts import (
     refrigerant_pressure_cloud_figure,
     temperature_figure,
     thermal_state_cloud_figure,
+    two_stage_compression_figure,
     zone_inventory_figure,
 )
-from liquid_cooling_sim.config import ScenarioId, SimulationConfig, default_config
-from liquid_cooling_sim.dashboard import OverviewSnapshot, build_overview_snapshot
+from liquid_cooling_sim.config import (
+    RefrigerationCycleMode,
+    ScenarioId,
+    SimulationConfig,
+    default_config,
+)
+from liquid_cooling_sim.dashboard import (
+    OverviewSnapshot,
+    build_equivalent_cycle_status,
+    build_overview_snapshot,
+    is_system_equivalent_cycle_frame,
+)
 from liquid_cooling_sim.dashboard_charts import (
     overview_key_curve_figure,
     refrigerant_loop_snapshot_figure,
+    system_equivalent_cycle_state_figure,
+    system_equivalent_energy_cloud_figure,
     system_architecture_figure,
 )
 from liquid_cooling_sim.display_units import (
@@ -65,6 +86,12 @@ from liquid_cooling_sim.presets import (
     preset_change_rows,
     preset_info,
 )
+from liquid_cooling_sim.refrigerant_catalog import (
+    CASCADE_PAIR_TEMPLATES,
+    RefrigerantRole,
+    refrigerant_candidate,
+    refrigerant_candidates,
+)
 from liquid_cooling_sim.scenarios import (
     COMPLETED_RUN_KPI_KEYS,
     ScenarioBatchResult,
@@ -87,11 +114,101 @@ from liquid_cooling_sim.web_theme import COMPATIBILITY_RADIO_KEY, DASHBOARD_CSS
 
 
 DISCLAIMER = "未经实测标定，仅用于趋势与控制研究；不作为厂家选型、性能承诺或安全认证依据。"
+SOFTWARE_NAME = "霜衡液冷系统瞬态仿真与控制分析软件"
+SOFTWARE_VERSION = "V1.0"
 _COOLANT_CONFIRMATION_KEY = "coolant_metadata_confirmed"
 _COOLANT_CONFIRMATION_RESET_KEY = "_reset_coolant_metadata_confirmed"
 _PARAMETER_APPLY_FEEDBACK_KEY = "_parameter_apply_feedback"
 _IMPORT_CONFIG_FEEDBACK_KEY = "_import_config_feedback"
 _PRESET_SELECTOR_KEY = "_whole_system_preset_selector"
+_LAST_LOADED_PRESET_KEY = "_last_loaded_whole_system_preset"
+
+_CYCLE_MODE_LABELS = {
+    RefrigerationCycleMode.SINGLE_STAGE: "单级压缩",
+    RefrigerationCycleMode.PARALLEL_DUAL_CIRCUIT: "双独立回路并联",
+    RefrigerationCycleMode.TWO_STAGE_COMPRESSION: "双级压缩（中间冷却）",
+    RefrigerationCycleMode.ECONOMIZED_VAPOR_INJECTION: "经济器喷气增焓",
+    RefrigerationCycleMode.CASCADE: "复叠式双回路",
+    RefrigerationCycleMode.AUTO_CASCADE: "自复叠（组分分离）",
+    RefrigerationCycleMode.TRANSCRITICAL_CO2: "R744 跨临界",
+}
+
+_CYCLE_MODE_CAPABILITY = {
+    RefrigerationCycleMode.SINGLE_STAGE: ("可运行（完整集总）", "完整集总瞬态"),
+    RefrigerationCycleMode.PARALLEL_DUAL_CIRCUIT: (
+        "可运行（系统级等效）",
+        "液侧/控制/保护/热量趋势；各回路冷媒状态不是真实解",
+    ),
+    RefrigerationCycleMode.TWO_STAGE_COMPRESSION: (
+        "可运行（集总双级动态）",
+        "集总双级；有限中间库存与两级独立调速",
+    ),
+    RefrigerationCycleMode.ECONOMIZED_VAPOR_INJECTION: (
+        "可运行（系统级等效）",
+        "液侧/控制/保护/热量趋势；喷气支路冷媒状态不是真实解",
+    ),
+    RefrigerationCycleMode.CASCADE: (
+        "可运行（系统级等效）",
+        "液侧/控制/保护/热量趋势；LT/HT 冷媒状态不是真实解",
+    ),
+    RefrigerationCycleMode.AUTO_CASCADE: (
+        "可运行（系统级等效）",
+        "液侧/控制/保护/热量趋势；局部组成与冷媒点位不是真实解",
+    ),
+    RefrigerationCycleMode.TRANSCRITICAL_CO2: (
+        "可运行（系统级等效）",
+        "R744 亚临界参考包络；喷射器开启时条件不支持",
+    ),
+}
+
+_SYSTEM_EQUIVALENT_CYCLE_MODES = {
+    RefrigerationCycleMode.PARALLEL_DUAL_CIRCUIT,
+    RefrigerationCycleMode.ECONOMIZED_VAPOR_INJECTION,
+    RefrigerationCycleMode.CASCADE,
+    RefrigerationCycleMode.AUTO_CASCADE,
+    RefrigerationCycleMode.TRANSCRITICAL_CO2,
+}
+
+
+def _cycle_run_block_reason(config: SimulationConfig) -> str | None:
+    """Return the explicit UI gate for a cycle that cannot be run as configured."""
+
+    if (
+        config.cycle.mode == RefrigerationCycleMode.TRANSCRITICAL_CO2
+        and config.cycle.transcritical_co2.ejector_enabled
+    ):
+        return (
+            "R744 喷射器开启条件暂不支持：当前系统级等效层不包含喷射器引射、"
+            "混合与分离守恒。请关闭喷射器后运行。"
+        )
+    if not config.cycle.can_run_transient:
+        return "当前循环模式尚未接入可运行的瞬态求解层。"
+    return None
+
+
+def _scenario_specs_require_risk_confirmation(
+    config: SimulationConfig,
+    specs: list[ScenarioSpec],
+) -> bool:
+    return (not config.protection.enabled) or any(
+        spec.protection_enabled is False for spec in specs
+    )
+
+
+def _resolve_preset_selector_id(
+    *,
+    matched_id: str | None,
+    last_loaded_id: object,
+    available_ids: set[str],
+) -> str:
+    """Choose a selector value after Streamlit cleaned the widget state."""
+
+    if matched_id in available_ids:
+        return matched_id
+    if isinstance(last_loaded_id, str) and last_loaded_id in available_ids:
+        return last_loaded_id
+    return PresetId.DEFAULT_R134A_MEG40.value
+
 
 _DISPLAY_UNIT_DEFAULTS = {
     "display_temperature_unit": "°C",
@@ -104,9 +221,19 @@ _DISPLAY_UNIT_DEFAULTS = {
 }
 
 _DASHBOARD_ROUTE_KEY = "dashboard_route"
+_CYCLE_MODE_DRAFT_KEY = "cycle_mode_draft"
+_CYCLE_MODE_DRAFT_RESET_KEY = "cycle_mode_draft_reset"
+_BATCH_CHECKPOINT_KEY = "_batch_checkpoint"
+_PREVIOUS_BATCH_ARCHIVE_KEY = "_previous_batch_archive"
 _OVERVIEW_ROUTE = "概览"
 _LEGACY_PAGE_OPTIONS = ["基础参数", "六场景动态仿真", "求解诊断", "解读报告"]
-_SCENARIO_RESULT_ROUTES = {"六场景动态仿真", "时序曲线", "云图总览", "点位数据"}
+_SCENARIO_RESULT_ROUTES = {
+    "六场景动态仿真",
+    "时序曲线",
+    "云图总览",
+    "点位数据",
+    "分析工作台",
+}
 _DIAGNOSTIC_ROUTES = {"求解诊断", "事件日志", "诊断信息"}
 
 
@@ -134,7 +261,7 @@ def _selected_scenario_id() -> ScenarioId:
 
 
 st.set_page_config(
-    page_title="液冷系统控制导向动态仿真原型",
+    page_title=SOFTWARE_NAME,
     page_icon=":material/ac_unit:",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -158,6 +285,10 @@ def _current_config() -> SimulationConfig:
 
 def _store_config(config: SimulationConfig) -> None:
     st.session_state.config_json = config.model_dump_json()
+    # The cycle selector lives outside the parameter form so its specialized
+    # fields can update immediately.  A committed/imported preset must reset
+    # that draft to the newly stored value on the next render.
+    st.session_state[_CYCLE_MODE_DRAFT_RESET_KEY] = True
 
 
 def _prepare_persistent_widget(
@@ -181,17 +312,25 @@ def _config_short_hash(config: SimulationConfig) -> str:
     return sha256(config.model_dump_json().encode("utf-8")).hexdigest()[:10]
 
 
-def _record_batch_identity(config: SimulationConfig, scenario_id: ScenarioId) -> None:
+def _record_batch_identity(
+    config: SimulationConfig,
+    batch: ScenarioBatchResult,
+) -> None:
     st.session_state.last_batch_metadata = {
         "run_id": uuid4().hex[:12],
         "created_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "scenario_id": scenario_id.value,
+        "scenario_id": batch.scenario_id.value,
         "config_short_hash": _config_short_hash(config),
     }
 
 
+def _last_batch_metadata_record() -> dict:
+    metadata_record = st.session_state.get("last_batch_metadata")
+    return metadata_record if isinstance(metadata_record, dict) else {}
+
+
 def _render_batch_identity(batch: ScenarioBatchResult, config: SimulationConfig) -> None:
-    metadata = st.session_state.get("last_batch_metadata", {})
+    metadata = _last_batch_metadata_record()
     matched = match_preset(config)
     preset_label = matched.label if matched is not None else "自定义配置"
     run_id = metadata.get("run_id", "未记录（请重新运行）")
@@ -294,78 +433,79 @@ def _result_unit_controls() -> DisplayUnits:
         )
     with st.expander("结果显示单位", expanded=True):
         st.caption("只改变页面显示与解读报告，不修改内部 SI 数据，也不会重新运行求解器。")
-        c1, c2, c3, c4 = st.columns(4)
-        c1.selectbox(
-            "温度显示单位",
-            TEMPERATURE_UNIT_OPTIONS,
-            key="_display_temperature_unit_widget",
-            on_change=_store_persistent_widget,
-            kwargs={
-                "state_key": "display_temperature_unit",
-                "widget_key": "_display_temperature_unit_widget",
-            },
-        )
-        c2.selectbox(
-            "压力显示单位",
-            PRESSURE_UNIT_OPTIONS,
-            key="_display_pressure_unit_widget",
-            on_change=_store_persistent_widget,
-            kwargs={
-                "state_key": "display_pressure_unit",
-                "widget_key": "_display_pressure_unit_widget",
-            },
-        )
-        c3.selectbox(
-            "流量显示单位",
-            FLOW_UNIT_OPTIONS,
-            key="_display_flow_unit_widget",
-            on_change=_store_persistent_widget,
-            kwargs={
-                "state_key": "display_flow_unit",
-                "widget_key": "_display_flow_unit_widget",
-            },
-        )
-        c4.selectbox(
-            "时间显示单位",
-            TIME_UNIT_OPTIONS,
-            key="_display_time_unit_widget",
-            on_change=_store_persistent_widget,
-            kwargs={
-                "state_key": "display_time_unit",
-                "widget_key": "_display_time_unit_widget",
-            },
-        )
-        c5, c6, c7 = st.columns(3)
-        c5.selectbox(
-            "比焓显示单位",
-            ENTHALPY_UNIT_OPTIONS,
-            key="_display_enthalpy_unit_widget",
-            on_change=_store_persistent_widget,
-            kwargs={
-                "state_key": "display_enthalpy_unit",
-                "widget_key": "_display_enthalpy_unit_widget",
-            },
-        )
-        c6.selectbox(
-            "冷媒密度显示单位",
-            DENSITY_UNIT_OPTIONS,
-            key="_display_density_unit_widget",
-            on_change=_store_persistent_widget,
-            kwargs={
-                "state_key": "display_density_unit",
-                "widget_key": "_display_density_unit_widget",
-            },
-        )
-        c7.selectbox(
-            "冷媒质量流量显示单位",
-            MASS_FLOW_UNIT_OPTIONS,
-            key="_display_mass_flow_unit_widget",
-            on_change=_store_persistent_widget,
-            kwargs={
-                "state_key": "display_mass_flow_unit",
-                "widget_key": "_display_mass_flow_unit_widget",
-            },
-        )
+        with st.container(key="result_unit_controls"):
+            c1, c2, c3, c4 = st.columns(4)
+            c1.selectbox(
+                "温度显示单位",
+                TEMPERATURE_UNIT_OPTIONS,
+                key="_display_temperature_unit_widget",
+                on_change=_store_persistent_widget,
+                kwargs={
+                    "state_key": "display_temperature_unit",
+                    "widget_key": "_display_temperature_unit_widget",
+                },
+            )
+            c2.selectbox(
+                "压力显示单位",
+                PRESSURE_UNIT_OPTIONS,
+                key="_display_pressure_unit_widget",
+                on_change=_store_persistent_widget,
+                kwargs={
+                    "state_key": "display_pressure_unit",
+                    "widget_key": "_display_pressure_unit_widget",
+                },
+            )
+            c3.selectbox(
+                "流量显示单位",
+                FLOW_UNIT_OPTIONS,
+                key="_display_flow_unit_widget",
+                on_change=_store_persistent_widget,
+                kwargs={
+                    "state_key": "display_flow_unit",
+                    "widget_key": "_display_flow_unit_widget",
+                },
+            )
+            c4.selectbox(
+                "时间显示单位",
+                TIME_UNIT_OPTIONS,
+                key="_display_time_unit_widget",
+                on_change=_store_persistent_widget,
+                kwargs={
+                    "state_key": "display_time_unit",
+                    "widget_key": "_display_time_unit_widget",
+                },
+            )
+            c5, c6, c7 = st.columns(3)
+            c5.selectbox(
+                "比焓显示单位",
+                ENTHALPY_UNIT_OPTIONS,
+                key="_display_enthalpy_unit_widget",
+                on_change=_store_persistent_widget,
+                kwargs={
+                    "state_key": "display_enthalpy_unit",
+                    "widget_key": "_display_enthalpy_unit_widget",
+                },
+            )
+            c6.selectbox(
+                "冷媒密度显示单位",
+                DENSITY_UNIT_OPTIONS,
+                key="_display_density_unit_widget",
+                on_change=_store_persistent_widget,
+                kwargs={
+                    "state_key": "display_density_unit",
+                    "widget_key": "_display_density_unit_widget",
+                },
+            )
+            c7.selectbox(
+                "冷媒质量流量显示单位",
+                MASS_FLOW_UNIT_OPTIONS,
+                key="_display_mass_flow_unit_widget",
+                on_change=_store_persistent_widget,
+                kwargs={
+                    "state_key": "display_mass_flow_unit",
+                    "widget_key": "_display_mass_flow_unit_widget",
+                },
+            )
         st.caption("温差在 °C/K 制式下显示为 K；选择 °F 时显示为 Δ°F。压力均为绝对压力。")
     return _session_display_units()
 
@@ -407,12 +547,21 @@ def _whole_system_preset_controls(config: SimulationConfig) -> None:
     infos = available_presets()
     by_id = {item.id.value: item for item in infos}
     matched = match_preset(config)
-    if _PRESET_SELECTOR_KEY not in st.session_state:
-        st.session_state[_PRESET_SELECTOR_KEY] = (
-            matched.id.value if matched is not None else PresetId.DEFAULT_R134A_MEG40.value
-        )
-    elif st.session_state[_PRESET_SELECTOR_KEY] not in by_id:
-        st.session_state[_PRESET_SELECTOR_KEY] = PresetId.DEFAULT_R134A_MEG40.value
+    matched_id = matched.id.value if matched is not None else None
+    resolved_id = _resolve_preset_selector_id(
+        matched_id=matched_id,
+        last_loaded_id=st.session_state.get(_LAST_LOADED_PRESET_KEY),
+        available_ids=set(by_id),
+    )
+    if matched_id is not None:
+        st.session_state[_LAST_LOADED_PRESET_KEY] = matched_id
+    elif st.session_state.get(_LAST_LOADED_PRESET_KEY) not in by_id:
+        st.session_state[_LAST_LOADED_PRESET_KEY] = resolved_id
+    if (
+        _PRESET_SELECTOR_KEY not in st.session_state
+        or st.session_state[_PRESET_SELECTOR_KEY] not in by_id
+    ):
+        st.session_state[_PRESET_SELECTOR_KEY] = resolved_id
 
     st.subheader("整机参数预设")
     if matched is None:
@@ -461,6 +610,7 @@ def _whole_system_preset_controls(config: SimulationConfig) -> None:
 
     if st.button("加载完整预设"):
         candidate = load_preset(selected.id)
+        st.session_state[_LAST_LOADED_PRESET_KEY] = selected.id.value
         calibration_rows = preset_change_rows(config, candidate)
         visible_rows = engineering_config_change_rows(config, candidate)
         existing_labels = {row["参数"] for row in calibration_rows}
@@ -494,9 +644,272 @@ def _batch_base_config(batch: ScenarioBatchResult) -> SimulationConfig | None:
     if config_json is None or set(specs) != set(batch.runs):
         return None
     try:
-        return SimulationConfig.model_validate_json(config_json)
+        config = SimulationConfig.model_validate_json(config_json)
     except (ValidationError, ValueError):
         return None
+    expected_specs = build_scenario_specs(config, batch.scenario_id)
+    candidate = {
+        "batch": batch,
+        "completed_cases": len(batch.runs),
+        "total_cases": len(expected_specs),
+    }
+    if (
+        len(batch.runs) != len(expected_specs)
+        or not _checkpoint_is_structurally_valid(candidate, batch.scenario_id)
+        or not _checkpoint_matches_current_specs(candidate, expected_specs)
+    ):
+        return None
+    return config
+
+
+def _checkpoint_is_structurally_valid(
+    checkpoint: object,
+    scenario_id: ScenarioId,
+) -> bool:
+    if not isinstance(checkpoint, dict):
+        return False
+    batch = checkpoint.get("batch")
+    completed_cases = checkpoint.get("completed_cases")
+    total_cases = checkpoint.get("total_cases")
+    return not (
+        not isinstance(batch, ScenarioBatchResult)
+        or not isinstance(completed_cases, int)
+        or not isinstance(total_cases, int)
+        or completed_cases < 0
+        or total_cases <= 0
+        or completed_cases > total_cases
+        or batch.scenario_id != scenario_id
+        or len(batch.runs) != completed_cases
+        or len(batch.specs) != completed_cases
+        or len(batch.comparison) != completed_cases
+        or set(batch.runs) != set(batch.specs)
+    )
+
+
+def _matching_batch_checkpoint(
+    config: SimulationConfig,
+    scenario_id: ScenarioId,
+) -> dict | None:
+    checkpoint = st.session_state.get(_BATCH_CHECKPOINT_KEY)
+    if not isinstance(checkpoint, dict):
+        return None
+    if checkpoint.get("scenario_id") != scenario_id.value:
+        return None
+    if checkpoint.get("config_json") != config.model_dump_json():
+        return None
+    if not _checkpoint_is_structurally_valid(checkpoint, scenario_id):
+        return None
+    return checkpoint
+
+
+def _checkpoint_matches_current_specs(
+    checkpoint: dict,
+    specs: list[ScenarioSpec],
+) -> bool:
+    batch = checkpoint["batch"]
+    completed_cases = checkpoint["completed_cases"]
+    labels = [spec.label or scenario_display_name(spec.id) for spec in specs]
+    if (
+        not specs
+        or checkpoint["total_cases"] != len(specs)
+        or completed_cases > len(specs)
+        or list(batch.runs) != labels[:completed_cases]
+    ):
+        return False
+    for label, current_spec in zip(
+        labels[:completed_cases],
+        specs[:completed_cases],
+        strict=True,
+    ):
+        archived_spec = batch.specs.get(label)
+        if (
+            archived_spec is None
+            or archived_spec.model_dump(mode="json")
+            != current_spec.model_dump(mode="json")
+        ):
+            return False
+    return True
+
+
+def _validated_checkpoint_context(
+    checkpoint: object,
+) -> tuple[SimulationConfig, ScenarioId] | None:
+    if not isinstance(checkpoint, dict):
+        return None
+    config_json = checkpoint.get("config_json")
+    try:
+        scenario_id = ScenarioId(checkpoint.get("scenario_id"))
+        checkpoint_config = SimulationConfig.model_validate_json(config_json)
+    except (TypeError, ValidationError, ValueError):
+        return None
+    if not _checkpoint_is_structurally_valid(checkpoint, scenario_id):
+        return None
+    specs = build_scenario_specs(checkpoint_config, scenario_id)
+    if not _checkpoint_matches_current_specs(checkpoint, specs):
+        return None
+    return checkpoint_config, scenario_id
+
+
+def _validated_previous_batch_archive(
+    archive: object,
+) -> tuple[ScenarioBatchResult, str, dict] | None:
+    if not isinstance(archive, dict):
+        return None
+    batch = archive.get("batch")
+    config_json = archive.get("config_json")
+    metadata_record = archive.get("metadata")
+    if (
+        not isinstance(batch, ScenarioBatchResult)
+        or not isinstance(config_json, str)
+        or not isinstance(metadata_record, dict)
+    ):
+        return None
+    try:
+        archive_config = SimulationConfig.model_validate_json(config_json)
+    except (ValidationError, ValueError):
+        return None
+    specs = build_scenario_specs(archive_config, batch.scenario_id)
+    candidate = {
+        "batch": batch,
+        "completed_cases": len(batch.runs),
+        "total_cases": len(specs),
+    }
+    if (
+        not _checkpoint_is_structurally_valid(candidate, batch.scenario_id)
+        or len(batch.runs) != len(specs)
+        or not _checkpoint_matches_current_specs(candidate, specs)
+    ):
+        return None
+    metadata_scenario = metadata_record.get("scenario_id")
+    metadata_hash = metadata_record.get("config_short_hash")
+    if (
+        metadata_scenario is not None
+        and metadata_scenario != batch.scenario_id.value
+    ) or (
+        metadata_hash is not None
+        and metadata_hash != _config_short_hash(archive_config)
+    ):
+        return None
+    return batch, config_json, dict(metadata_record)
+
+
+def _load_checkpoint_context(config_json: str, scenario_value: str) -> None:
+    try:
+        checkpoint_config = SimulationConfig.model_validate_json(config_json)
+        scenario_id = ScenarioId(scenario_value)
+    except (ValidationError, ValueError):
+        return
+    if isinstance(st.session_state.get("last_batch"), ScenarioBatchResult):
+        _archive_current_batch_before_run()
+    _store_config(checkpoint_config)
+    st.session_state.selected_scenario_id = scenario_id
+    st.session_state["_selected_scenario_id_widget"] = scenario_id
+    st.session_state.pop("_previous_batch_display_active", None)
+
+
+def _discard_batch_checkpoint() -> None:
+    st.session_state.pop(_BATCH_CHECKPOINT_KEY, None)
+    st.session_state.pop("_previous_batch_display_active", None)
+
+
+def _discard_previous_batch_archive() -> None:
+    st.session_state.pop(_PREVIOUS_BATCH_ARCHIVE_KEY, None)
+
+
+def _store_batch_checkpoint(
+    config: SimulationConfig,
+    scenario_id: ScenarioId,
+    batch: ScenarioBatchResult,
+    *,
+    total_cases: int,
+) -> None:
+    st.session_state[_BATCH_CHECKPOINT_KEY] = {
+        "scenario_id": scenario_id.value,
+        "config_json": config.model_dump_json(),
+        "completed_cases": len(batch.runs),
+        "total_cases": total_cases,
+        "batch": batch,
+    }
+
+
+def _archive_current_batch_before_run() -> None:
+    batch = st.session_state.get("last_batch")
+    if isinstance(batch, ScenarioBatchResult):
+        st.session_state[_PREVIOUS_BATCH_ARCHIVE_KEY] = {
+            "batch": batch,
+            "config_json": st.session_state.get("last_batch_config_json"),
+            "metadata": dict(_last_batch_metadata_record()),
+        }
+    st.session_state.last_batch = None
+    st.session_state.pop("last_batch_config_json", None)
+    st.session_state.last_batch_metadata = {}
+    st.session_state.pop("last_selected_case", None)
+
+
+def _commit_completed_batch(
+    config: SimulationConfig,
+    scenario_id: ScenarioId,
+    batch: ScenarioBatchResult,
+) -> None:
+    specs = build_scenario_specs(config, scenario_id)
+    candidate = {
+        "batch": batch,
+        "completed_cases": len(batch.runs),
+        "total_cases": len(specs),
+    }
+    if (
+        batch.scenario_id != scenario_id
+        or not _checkpoint_is_structurally_valid(candidate, scenario_id)
+        or len(batch.runs) != len(specs)
+        or not _checkpoint_matches_current_specs(candidate, specs)
+    ):
+        raise ValueError(
+            "拒绝提交批次：结果工况、场景归属或当前场景矩阵不一致。"
+        )
+    st.session_state.last_batch = batch
+    st.session_state.last_batch_config_json = config.model_dump_json()
+    st.session_state.pop(_BATCH_CHECKPOINT_KEY, None)
+    st.session_state.pop(_PREVIOUS_BATCH_ARCHIVE_KEY, None)
+    st.session_state.pop("_previous_batch_display_active", None)
+    _record_batch_identity(config, batch)
+
+
+def _restore_previous_batch() -> bool:
+    archive = st.session_state.get(_PREVIOUS_BATCH_ARCHIVE_KEY)
+    validated = _validated_previous_batch_archive(archive)
+    if validated is None:
+        return False
+    batch, config_json, metadata_record = validated
+    archive_config = SimulationConfig.model_validate_json(config_json)
+    _store_config(archive_config)
+    st.session_state.selected_scenario_id = batch.scenario_id
+    st.session_state["_selected_scenario_id_widget"] = batch.scenario_id
+    st.session_state.last_batch = batch
+    st.session_state.last_batch_config_json = config_json
+    st.session_state.last_batch_metadata = dict(metadata_record)
+    st.session_state.pop(_PREVIOUS_BATCH_ARCHIVE_KEY, None)
+    st.session_state["_previous_batch_display_active"] = True
+    return True
+
+
+def _promote_complete_batch_checkpoint(config: SimulationConfig) -> bool:
+    raw_checkpoint = st.session_state.get(_BATCH_CHECKPOINT_KEY)
+    if not isinstance(raw_checkpoint, dict):
+        return False
+    try:
+        scenario_id = ScenarioId(raw_checkpoint.get("scenario_id"))
+    except (TypeError, ValueError):
+        return False
+    checkpoint = _matching_batch_checkpoint(config, scenario_id)
+    specs = build_scenario_specs(config, scenario_id)
+    if (
+        checkpoint is None
+        or checkpoint["completed_cases"] != checkpoint["total_cases"]
+        or not _checkpoint_matches_current_specs(checkpoint, specs)
+    ):
+        return False
+    _commit_completed_batch(config, scenario_id, checkpoint["batch"])
+    return True
 
 
 def _comparison_row(
@@ -662,20 +1075,76 @@ def _comparison_row(
 
 def _run_batch(config: SimulationConfig, scenario_id: ScenarioId) -> ScenarioBatchResult:
     specs = build_scenario_specs(config, scenario_id)
-    progress = st.progress(0.0, text="准备仿真")
+    if not specs:
+        st.session_state.pop(_BATCH_CHECKPOINT_KEY, None)
+        raise ValueError(
+            f"场景 {scenario_id.value} 未生成任何工况，无法启动批量仿真。"
+        )
+    labels = [spec.label or scenario_display_name(spec.id) for spec in specs]
+    checkpoint = _matching_batch_checkpoint(config, scenario_id)
+    checkpoint_batch = checkpoint["batch"] if checkpoint is not None else None
+    reusable_results: dict[str, SimulationResult] = {}
+    if (
+        checkpoint is not None
+        and _checkpoint_matches_current_specs(checkpoint, specs)
+    ):
+        reusable_results = dict(checkpoint_batch.runs)
+    else:
+        empty_batch = ScenarioBatchResult(
+            scenario_id,
+            {},
+            pd.DataFrame(),
+            {},
+        )
+        _store_batch_checkpoint(
+            config,
+            scenario_id,
+            empty_batch,
+            total_cases=len(specs),
+        )
+
+    progress = st.progress(
+        len(reusable_results) / len(specs),
+        text=(
+            f"恢复检查点 {len(reusable_results)}/{len(specs)}"
+            if reusable_results
+            else "准备仿真"
+        ),
+    )
     runs: dict[str, SimulationResult] = {}
     specs_by_label: dict[str, ScenarioSpec] = {}
     rows: list[dict[str, float | str | bool]] = []
     for index, spec in enumerate(specs, start=1):
+        label = spec.label or scenario_display_name(spec.id)
         progress.progress(
             (index - 1) / len(specs),
-            text=f"运行 {index}/{len(specs)}：{spec.label}",
+            text=(
+                f"恢复 {index}/{len(specs)}：{label}"
+                if label in reusable_results
+                else f"运行 {index}/{len(specs)}：{label}"
+            ),
         )
-        result = _run_case_cached(config.model_dump_json(), spec.model_dump_json())
-        label = spec.label or scenario_display_name(spec.id)
+        result = reusable_results.get(label)
+        if result is None:
+            result = _run_case_cached(
+                config.model_dump_json(),
+                spec.model_dump_json(),
+            )
         runs[label] = result
         specs_by_label[label] = spec
         rows.append(_comparison_row(label, spec, result, config))
+        checkpoint_batch = ScenarioBatchResult(
+            scenario_id,
+            dict(runs),
+            pd.DataFrame(rows),
+            dict(specs_by_label),
+        )
+        _store_batch_checkpoint(
+            config,
+            scenario_id,
+            checkpoint_batch,
+            total_cases=len(specs),
+        )
         progress.progress(index / len(specs), text=f"已完成 {index}/{len(specs)}")
     return ScenarioBatchResult(scenario_id, runs, pd.DataFrame(rows), specs_by_label)
 
@@ -687,12 +1156,21 @@ def _render_cloud_result_section(
     *,
     incomplete: bool,
 ) -> None:
-    cloud_figures = [
-        thermal_state_cloud_figure(frame, units, config),
-        refrigerant_pressure_cloud_figure(frame, units),
-        actuator_state_cloud_figure(frame, units),
-        empirical_zone_cloud_figure(frame, units),
-    ]
+    system_equivalent = is_system_equivalent_cycle_frame(frame)
+    if system_equivalent:
+        cloud_figures = [
+            thermal_state_cloud_figure(frame, units, config),
+            system_equivalent_energy_cloud_figure(frame, units),
+            actuator_state_cloud_figure(frame, units),
+            system_equivalent_cycle_state_figure(frame, units),
+        ]
+    else:
+        cloud_figures = [
+            thermal_state_cloud_figure(frame, units, config),
+            refrigerant_pressure_cloud_figure(frame, units),
+            actuator_state_cloud_figure(frame, units),
+            empirical_zone_cloud_figure(frame, units),
+        ]
     if incomplete:
         for figure in cloud_figures:
             figure.update_layout(title=f"部分轨迹诊断：{figure.layout.title.text}")
@@ -704,11 +1182,33 @@ def _render_cloud_result_section(
         "请求、运行和锁定行用 0/100 表示二值状态，不代表占空比。"
         "经验区段不是换热器真实几何长度，也不代表方程拓扑切换。"
     )
+    if system_equivalent:
+        st.info(
+            "当前是系统级等效高级循环：云图显示液体侧、执行器和整机能量总量；"
+            "该架构真实压力点位、过热/过冷、经验冷媒区段与局部库存未求解，"
+            "因此不会绘制为空白压力云图，也不会使用 reference_* 诊断值代替。"
+        )
     cloud_left, cloud_right = st.columns(2)
-    cloud_left.plotly_chart(cloud_figures[0], width="stretch")
-    cloud_right.plotly_chart(cloud_figures[1], width="stretch")
-    cloud_left.plotly_chart(cloud_figures[2], width="stretch")
-    cloud_right.plotly_chart(cloud_figures[3], width="stretch")
+    cloud_left.plotly_chart(
+        cloud_figures[0],
+        width="stretch",
+        key="result_cloud_thermal_state_chart",
+    )
+    cloud_right.plotly_chart(
+        cloud_figures[1],
+        width="stretch",
+        key="result_cloud_secondary_state_chart",
+    )
+    cloud_left.plotly_chart(
+        cloud_figures[2],
+        width="stretch",
+        key="result_cloud_actuator_state_chart",
+    )
+    cloud_right.plotly_chart(
+        cloud_figures[3],
+        width="stretch",
+        key="result_cloud_cycle_state_chart",
+    )
 
 
 def _render_timeseries_result_section(
@@ -720,21 +1220,46 @@ def _render_timeseries_result_section(
     *,
     incomplete: bool,
 ) -> None:
-    figures = [
-        temperature_figure(frame, config, units),
-        pressure_figure(frame, units),
-        flow_actuator_figure(frame, units),
-        zone_inventory_figure(frame, units),
-    ]
+    system_equivalent = is_system_equivalent_cycle_frame(frame)
+    if system_equivalent:
+        figures = [
+            temperature_figure(frame, config, units),
+            system_equivalent_energy_cloud_figure(frame, units),
+            flow_actuator_figure(frame, units),
+            system_equivalent_cycle_state_figure(frame, units),
+        ]
+    else:
+        figures = [
+            temperature_figure(frame, config, units),
+            pressure_figure(frame, units),
+            flow_actuator_figure(frame, units),
+            zone_inventory_figure(frame, units),
+        ]
     if incomplete:
         for figure in figures:
             figure.update_layout(title=f"部分轨迹诊断：{figure.layout.title.text}")
     st.subheader("详细时序曲线")
     left, right = st.columns(2)
-    left.plotly_chart(figures[0], width="stretch")
-    right.plotly_chart(figures[1], width="stretch")
-    left.plotly_chart(figures[2], width="stretch")
-    right.plotly_chart(figures[3], width="stretch")
+    left.plotly_chart(
+        figures[0],
+        width="stretch",
+        key="result_timeseries_temperature_chart",
+    )
+    right.plotly_chart(
+        figures[1],
+        width="stretch",
+        key="result_timeseries_secondary_chart",
+    )
+    left.plotly_chart(
+        figures[2],
+        width="stretch",
+        key="result_timeseries_flow_actuator_chart",
+    )
+    right.plotly_chart(
+        figures[3],
+        width="stretch",
+        key="result_timeseries_cycle_state_chart",
+    )
     if scenario_id == ScenarioId.LOAD_STEP:
         st.markdown("#### 负载阶跃闭环响应证据")
         st.caption(
@@ -743,7 +1268,13 @@ def _render_timeseries_result_section(
             "只有阶跃前基线、阶跃时压缩机在线以及投影前守恒门禁全部通过后，"
             "这些增量才可用于 IAE 和温度回带评价；持续负载能力与稳态 EEV 结论还必须通过末端新热平衡门槛。"
         )
-        if has_load_step_response_data(frame):
+        if system_equivalent:
+            st.info(
+                "高级循环系统级等效结果不发布真实冷媒质量流量；"
+                "请用上方等效能量流云图和液体侧温度响应评价整机负载跟随，"
+                "不要把 reference_* 冷媒流量用于所选架构的 EEV 或压缩机选型。"
+            )
+        elif has_load_step_response_data(frame):
             st.plotly_chart(
                 load_step_response_figure(frame, units, event_time_s),
                 width="stretch",
@@ -760,6 +1291,40 @@ def _render_cycle_point_result_section(
     incomplete: bool,
 ) -> None:
     st.markdown("#### 制冷循环点位分析")
+    equivalent_status = build_equivalent_cycle_status(frame, units)
+    if equivalent_status is not None:
+        st.info(
+            f"{equivalent_status.mode_label} 当前采用“{equivalent_status.support_label}”。"
+            f"{equivalent_status.solved_scope}；{equivalent_status.unresolved_scope}。"
+            "这是当前模型边界，不是求解器失败。"
+        )
+        st.plotly_chart(
+            system_equivalent_cycle_state_figure(frame, units),
+            width="stretch",
+            key="result_equivalent_cycle_state_chart",
+        )
+        st.caption(
+            "下方仅列出公开的系统级总量和架构记账量。"
+            "reference_* 字段只用于复现内部参考包络诊断，不是所选高级循环的真实点位。"
+        )
+        quantity_rows = [
+            {
+                "类别": "系统已求解" if item in equivalent_status.system_quantities else "架构记账",
+                "参数": item.label,
+                "当前值": (
+                    f"{item.display_value} {item.unit}".strip()
+                    if item.display_value != "--"
+                    else "--"
+                ),
+                "解释": item.detail,
+            }
+            for item in (
+                *equivalent_status.system_quantities,
+                *equivalent_status.architecture_quantities,
+            )
+        ]
+        st.dataframe(pd.DataFrame(quantity_rows), width="stretch", hide_index=True)
+        return
     st.caption(
         "以下为冷媒集总状态点，不是管壁温度、传感器实测值或 CFD 空间场。"
         "本版未建模连接管路的压降和热漏，因此蒸发器出口=压缩机吸气、压缩机排气=冷凝器进口、"
@@ -767,6 +1332,19 @@ def _render_cycle_point_result_section(
         "压缩机无冷媒流量时，吸排气及冷凝器进口曲线主动断开，避免把停机虚拟代数状态解释为实测流动状态。"
     )
     if has_cycle_point_data(frame):
+        two_stage_frame = bool(
+            "cycle_mode" in frame
+            and frame["cycle_mode"].astype(str).eq(
+                RefrigerationCycleMode.TWO_STAGE_COMPRESSION.value
+            ).any()
+        )
+        component_options = (
+            tuple(CYCLE_POINT_COMPONENT_LABELS)
+            if two_stage_frame
+            else ("compressor", "condenser", "evaporator", "eev")
+        )
+        if st.session_state.get("result_cycle_component") not in component_options:
+            st.session_state["result_cycle_component"] = "compressor"
         for state_key, default in (
             ("result_cycle_view", "whole_system"),
             ("result_cycle_parameter", "temperature"),
@@ -806,7 +1384,7 @@ def _render_cycle_point_result_section(
         )
         cycle_component = component_column.selectbox(
             "单一部件",
-            tuple(CYCLE_POINT_COMPONENT_LABELS),
+            component_options,
             format_func=CYCLE_POINT_COMPONENT_LABELS.get,
             disabled=cycle_view != "component",
             key="_result_cycle_component_widget",
@@ -816,9 +1394,15 @@ def _render_cycle_point_result_section(
                 "widget_key": "_result_cycle_component_widget",
             },
         )
+        point_contract = (
+            "双级模式按 P1–P6 显示一级吸排气、中冷出口/二级吸气、二级排气、冷凝出口和阀后状态；"
+            "中间状态来自有限容积的动态压力/焓库存。"
+            if two_stage_frame
+            else "整机模块按 P1–P4 独立热力状态去重；压力按高低压侧合并，EEV 比焓按等焓节流合并。"
+        )
         st.caption(
-            "整机模块按 P1–P4 独立热力状态去重；压力按高低压侧合并，"
-            "EEV 比焓按等焓节流合并。单一部件模块只显示所选部件的有效进出口状态。"
+            point_contract
+            + "单一部件模块只显示所选部件的有效进出口状态。"
             "选择温度时，蒸发器出口过热度和冷凝器出口过冷度使用右轴叠加，"
             "两者均按实际点位温度相对露点/泡点计算为有符号温差，允许为负；"
             "温差单位固定为 ℃，不按绝对温标做偏置换算。"
@@ -848,6 +1432,17 @@ def _render_cycle_point_result_section(
             width="stretch",
             key="result_cycle_flow_quality_chart",
         )
+        if two_stage_frame:
+            st.plotly_chart(
+                two_stage_compression_figure(frame, units),
+                width="stretch",
+                key="result_two_stage_compression_chart",
+            )
+            st.caption(
+                "双级专属图中的中间压力由有限中间控制体的质量、能量守恒动态求得；"
+                "√(P低·P高) 乘配置倍率仅作为两级转速协调目标。"
+                "图中数值仍是集总模型状态，不是实际中间管路或容器传感器测量值。"
+            )
         st.caption(
             "EEV 阀后/蒸发器进口按低压与阀前比焓进行 P-H 等焓重建；"
             "干度只在重建状态处于两相区时显示，单相阶段留空。"
@@ -947,21 +1542,31 @@ def _show_run(
         st.subheader("部分轨迹诊断图（非完整结果）")
     else:
         metrics = st.columns(5)
+        system_equivalent = is_system_equivalent_cycle_frame(frame)
         freeze_margin = float(
             units.temperature_delta_from_k(frame["freeze_margin_k"].min())
         )
-        high_pressure = float(units.pressure_from_pa(frame["high_pressure_pa"].max()))
         metrics[0].metric(
             "最低冻结裕量",
             f"{freeze_margin:.2f} {units.temperature_delta_label}",
         )
-        metrics[1].metric("最高高压", f"{high_pressure:.3f} {units.pressure}")
-        metrics[2].metric(
-            "质量漂移",
-            f"{100*result.diagnostics.mass_drift_fraction:.4f} %",
-        )
+        if system_equivalent:
+            metrics[1].metric("真实最高高压", "未求解")
+            metrics[2].metric("架构冷媒质量漂移", "未求解")
+        else:
+            high_pressure = float(
+                units.pressure_from_pa(frame["high_pressure_pa"].max())
+            )
+            metrics[1].metric(
+                "最高高压",
+                f"{high_pressure:.3f} {units.pressure}",
+            )
+            metrics[2].metric(
+                "质量漂移",
+                f"{100*result.diagnostics.mass_drift_fraction:.4f} %",
+            )
         metrics[3].metric(
-            "能量残差",
+            "系统能量残差" if system_equivalent else "能量残差",
             f"{100*result.diagnostics.energy_residual_fraction:.3f} %",
         )
         metrics[4].metric("求解器", result.diagnostics.method)
@@ -997,7 +1602,434 @@ def _parameter_page(config: SimulationConfig) -> None:
         "4 kW 与 20 °C 是名义输入，不是已验收的容量标定点。"
     )
     _whole_system_preset_controls(config)
+    if st.session_state.pop(_CYCLE_MODE_DRAFT_RESET_KEY, False):
+        st.session_state[_CYCLE_MODE_DRAFT_KEY] = config.cycle.mode.value
+    if _CYCLE_MODE_DRAFT_KEY not in st.session_state:
+        st.session_state[_CYCLE_MODE_DRAFT_KEY] = config.cycle.mode.value
+    cycle_mode = RefrigerationCycleMode(
+        st.selectbox(
+            "循环模式",
+            options=[mode.value for mode in RefrigerationCycleMode],
+            format_func=lambda value: _CYCLE_MODE_LABELS[
+                RefrigerationCycleMode(value)
+            ],
+            help="选择后立即展开对应参数；点击“应用并校验参数”后才写入正式配置。",
+            key=_CYCLE_MODE_DRAFT_KEY,
+        )
+    )
+    system_equivalent_mode = cycle_mode in _SYSTEM_EQUIVALENT_CYCLE_MODES
+    r744_reference_taken_over = (
+        cycle_mode == RefrigerationCycleMode.TRANSCRITICAL_CO2
+    )
+    reference_refrigerant_config = (
+        load_preset(PresetId.R744_MEG40_SUBCRITICAL_PROPERTY_ONLY_V1).refrigerant
+        if r744_reference_taken_over
+        else config.refrigerant
+    )
+    st.caption(
+        f"已保存：{_CYCLE_MODE_LABELS[config.cycle.mode]}；"
+        "当前选择为表单草稿，提交并通过校验后生效。"
+    )
+    with st.expander("查看 7 种循环模型与当前求解能力"):
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "循环模式": _CYCLE_MODE_LABELS[mode],
+                        "求解状态": _CYCLE_MODE_CAPABILITY[mode][0],
+                        "模型边界": _CYCLE_MODE_CAPABILITY[mode][1],
+                    }
+                    for mode in RefrigerationCycleMode
+                ]
+            ),
+            hide_index=True,
+            width="stretch",
+        )
     with st.form("parameters"):
+        st.markdown("##### 制冷循环结构")
+        two_stage = config.cycle.two_stage
+        two_stage_intermediate_pressure_ratio = (
+            two_stage.intermediate_pressure_ratio
+        )
+        two_stage_intercooler_effectiveness_percent = (
+            two_stage.intercooler_effectiveness * 100.0
+        )
+        two_stage_intercooler_approach_k = two_stage.intercooler_approach_k
+        two_stage_high_stage_displacement_ratio = (
+            two_stage.high_stage_displacement_ratio
+        )
+        two_stage_low_stage_efficiency_multiplier = (
+            two_stage.low_stage_efficiency_multiplier
+        )
+        two_stage_high_stage_efficiency_multiplier = (
+            two_stage.high_stage_efficiency_multiplier
+        )
+        cascade = config.cycle.cascade
+        cascade_low_stage_refrigerant = cascade.low_stage_refrigerant_name
+        cascade_high_stage_refrigerant = cascade.high_stage_refrigerant_name
+        cascade_interface_temperature_c = (
+            cascade.cascade_interface_temperature_k - 273.15
+        )
+        cascade_approach_k = cascade.cascade_approach_k
+        cascade_low_stage_charge_kg = cascade.low_stage_charge_kg
+        cascade_high_stage_charge_kg = cascade.high_stage_charge_kg
+        auto_cascade = config.cycle.auto_cascade
+        auto_cascade_components = auto_cascade.mixture.components
+        auto_cascade_mass_fractions = auto_cascade.mixture.overall_mass_fractions
+        auto_cascade_fixed_composition_reference = (
+            auto_cascade.fixed_composition_reference_name
+        )
+        auto_cascade_total_charge_kg = auto_cascade.total_charge_kg
+        auto_cascade_separator_volume_l = (
+            auto_cascade.phase_separator_volume_m3 * 1000.0
+        )
+        auto_cascade_separator_efficiency_percent = (
+            auto_cascade.phase_separator_efficiency * 100.0
+        )
+        auto_cascade_internal_hx_ua_w_k = auto_cascade.internal_hx_ua_w_k
+        auto_cascade_internal_hx_wall_capacity_kj_k = (
+            auto_cascade.internal_hx_wall_capacity_j_k / 1000.0
+        )
+        evi = config.cycle.economized_vapor_injection
+        evi_intermediate_pressure_ratio = evi.intermediate_pressure_ratio
+        evi_nominal_injection_percent = evi.nominal_injection_fraction * 100.0
+        evi_flash_tank_volume_l = evi.flash_tank_volume_m3 * 1000.0
+        evi_economizer_ua_w_k = evi.economizer_ua_w_k
+        parallel = config.cycle.parallel_dual_circuit
+        parallel_circuit_count = parallel.circuit_count
+        parallel_lead_lag_rotation_s = parallel.lead_lag_rotation_s
+        parallel_per_circuit_charge_kg = parallel.per_circuit_charge_kg
+        co2_cycle = config.cycle.transcritical_co2
+        co2_high_side_pressure_mpa = (
+            co2_cycle.high_side_pressure_setpoint_pa / 1.0e6
+        )
+        co2_gas_cooler_approach_k = co2_cycle.gas_cooler_outlet_approach_k
+        co2_receiver_volume_l = co2_cycle.receiver_volume_m3 * 1000.0
+        co2_ejector_enabled = co2_cycle.ejector_enabled
+        if cycle_mode == RefrigerationCycleMode.SINGLE_STAGE:
+            st.success(
+                "完整瞬态：单冷媒、低/高压两侧库存、移动边界换热器、单台压缩机与单只 EEV。"
+            )
+        elif cycle_mode == RefrigerationCycleMode.TWO_STAGE_COMPRESSION:
+            st.warning(
+                "集总双级瞬态：有限中间控制体按质量与能量守恒积分压力/焓及库存，"
+                "两级质量流和转速惯性分别计算，停机按高压→中压→低压路径均压。"
+                "该模型仍不包含真实中间容器几何、闪蒸罐、喷气增焓或级间管路压降。"
+            )
+            ts1, ts2, ts3, ts4 = st.columns(4)
+            two_stage_intermediate_pressure_ratio = ts1.number_input(
+                "中间压力倍率 / ×√(P低·P高)",
+                value=two_stage.intermediate_pressure_ratio,
+                min_value=0.60,
+                max_value=1.60,
+                step=0.01,
+            )
+            two_stage_intercooler_effectiveness_percent = ts2.number_input(
+                "中冷器有效度 / %",
+                value=two_stage.intercooler_effectiveness * 100.0,
+                min_value=0.0,
+                max_value=100.0,
+                step=1.0,
+            )
+            two_stage_intercooler_approach_k = ts3.number_input(
+                "中冷出口过热 / ℃",
+                value=two_stage.intercooler_approach_k,
+                min_value=0.1,
+                max_value=60.0,
+                step=0.5,
+            )
+            two_stage_high_stage_displacement_ratio = ts4.number_input(
+                "高段/低段排量比",
+                value=two_stage.high_stage_displacement_ratio,
+                min_value=0.05,
+                max_value=3.0,
+                step=0.01,
+            )
+            te1, te2 = st.columns(2)
+            two_stage_low_stage_efficiency_multiplier = te1.number_input(
+                "一级等熵效率倍率 / ×基准压缩机",
+                value=two_stage.low_stage_efficiency_multiplier,
+                min_value=0.50,
+                max_value=1.30,
+                step=0.01,
+            )
+            two_stage_high_stage_efficiency_multiplier = te2.number_input(
+                "二级等熵效率倍率 / ×基准压缩机",
+                value=two_stage.high_stage_efficiency_multiplier,
+                min_value=0.50,
+                max_value=1.30,
+                step=0.01,
+            )
+        elif cycle_mode == RefrigerationCycleMode.CASCADE:
+            st.warning(
+                "系统级等效可运行：低温级与高温级专属参数用于架构与名义容量披露；"
+                "求解器以本页下方“等效基准部件参数”计算液侧、控制、保护与热量趋势。"
+                "LT/HT 独立库存、压力和点位不是本次等效求解的真实解。"
+            )
+            high_candidates = refrigerant_candidates(
+                RefrigerantRole.CASCADE_HIGH_STAGE
+            )
+            low_candidates = refrigerant_candidates(
+                RefrigerantRole.CASCADE_LOW_STAGE
+            )
+            high_labels = {item.designation: item.label for item in high_candidates}
+            low_labels = {item.designation: item.label for item in low_candidates}
+            high_options = [item.designation for item in high_candidates]
+            low_options = [item.designation for item in low_candidates]
+            if cascade.high_stage_refrigerant_name not in high_options:
+                high_options.append(cascade.high_stage_refrigerant_name)
+                high_labels[cascade.high_stage_refrigerant_name] = (
+                    f"{cascade.high_stage_refrigerant_name}（自定义）"
+                )
+            if cascade.low_stage_refrigerant_name not in low_options:
+                low_options.append(cascade.low_stage_refrigerant_name)
+                low_labels[cascade.low_stage_refrigerant_name] = (
+                    f"{cascade.low_stage_refrigerant_name}（自定义）"
+                )
+            cs1, cs2, cs3, cs4 = st.columns(4)
+            cascade_high_stage_refrigerant = cs1.selectbox(
+                "高温级冷媒候选",
+                options=high_options,
+                index=high_options.index(cascade.high_stage_refrigerant_name),
+                format_func=lambda value: high_labels[value],
+            )
+            cascade_low_stage_refrigerant = cs2.selectbox(
+                "低温级冷媒候选",
+                options=low_options,
+                index=low_options.index(cascade.low_stage_refrigerant_name),
+                format_func=lambda value: low_labels[value],
+            )
+            cascade_interface_temperature_c = cs3.number_input(
+                "复叠界面名义温度 / °C",
+                value=cascade.cascade_interface_temperature_k - 273.15,
+            )
+            cascade_approach_k = cs4.number_input(
+                "复叠换热最小端差 / ℃",
+                value=cascade.cascade_approach_k,
+                min_value=0.1,
+                max_value=40.0,
+                step=0.5,
+            )
+            charge1, charge2 = st.columns(2)
+            cascade_high_stage_charge_kg = charge1.number_input(
+                "高温级名义充注量 / kg",
+                value=cascade.high_stage_charge_kg,
+                min_value=0.001,
+                step=0.01,
+            )
+            cascade_low_stage_charge_kg = charge2.number_input(
+                "低温级名义充注量 / kg",
+                value=cascade.low_stage_charge_kg,
+                min_value=0.001,
+                step=0.01,
+            )
+            selected_high = refrigerant_candidate(cascade_high_stage_refrigerant)
+            selected_low = refrigerant_candidate(cascade_low_stage_refrigerant)
+            for stage_name, selected_candidate in (
+                ("高温级", selected_high),
+                ("低温级", selected_low),
+            ):
+                if selected_candidate is not None:
+                    st.caption(
+                        f"{stage_name} {selected_candidate.designation} · "
+                        f"{selected_candidate.kind} · 安全分类 {selected_candidate.safety_class}："
+                        f"{selected_candidate.note}"
+                    )
+            st.info(
+                "内置复叠候选模板："
+                + "；".join(template.label for template in CASCADE_PAIR_TEMPLATES)
+                + "。这些只是物性与架构候选，不是机组选型结论。"
+            )
+        elif cycle_mode == RefrigerationCycleMode.AUTO_CASCADE:
+            st.warning(
+                "系统级等效可运行：当前 schema_version=1 保存二元总充注组成与分离架构，"
+                "并用下方等效基准回路计算液侧、控制、保护与热量趋势。真实分离器的局部液相/气相"
+                "组成、逐组分库存和支路点位不是本次等效求解的真实解。"
+            )
+            property_candidates = refrigerant_candidates(
+                RefrigerantRole.AUTO_CASCADE_PROPERTY_STUDY
+            )
+            property_candidate_labels = {
+                candidate.designation: candidate.label
+                for candidate in property_candidates
+            }
+            property_candidate_options: list[str | None] = [
+                None,
+                *(candidate.designation for candidate in property_candidates),
+            ]
+            saved_reference = auto_cascade.fixed_composition_reference_name
+            if (
+                saved_reference is not None
+                and saved_reference not in property_candidate_options
+            ):
+                property_candidate_options.append(saved_reference)
+                property_candidate_labels[saved_reference] = (
+                    f"{saved_reference}（外部配置参考）"
+                )
+            auto_cascade_fixed_composition_reference = st.selectbox(
+                "载入固定组成物性参考候选",
+                options=property_candidate_options,
+                index=property_candidate_options.index(saved_reference),
+                format_func=lambda value: (
+                    "不载入（仅保存下方二元逐组分配置）"
+                    if value is None
+                    else property_candidate_labels[value]
+                ),
+                help=(
+                    "候选来自内置冷媒目录，仅保存为泡点、露点和温滑对照名称；"
+                    "不会把预定义混合物错误拆成当前 schema v1 的二元组分。"
+                ),
+            )
+            selected_property_candidate = (
+                refrigerant_candidate(auto_cascade_fixed_composition_reference)
+                if auto_cascade_fixed_composition_reference is not None
+                else None
+            )
+            if selected_property_candidate is not None:
+                st.caption(
+                    f"已载入参考：{selected_property_candidate.label} · "
+                    f"安全分类 {selected_property_candidate.safety_class}。"
+                    f"{selected_property_candidate.note}"
+                )
+            component1, component2, fraction_col = st.columns(3)
+            component_names = list(auto_cascade.mixture.components)
+            while len(component_names) < 2:
+                component_names.append("R23")
+            first_component = component1.text_input(
+                "高沸点组分",
+                value=component_names[0],
+            )
+            second_component = component2.text_input(
+                "低沸点组分",
+                value=component_names[1],
+            )
+            first_fraction_percent = fraction_col.number_input(
+                "二元总充注：高沸点组分质量分数 / %",
+                value=auto_cascade.mixture.overall_mass_fractions[0] * 100.0,
+                min_value=1.0,
+                max_value=99.0,
+                step=1.0,
+            )
+            auto_cascade_components = (first_component, second_component)
+            auto_cascade_mass_fractions = (
+                first_fraction_percent / 100.0,
+                1.0 - first_fraction_percent / 100.0,
+            )
+            ac1, ac2, ac3, ac4 = st.columns(4)
+            auto_cascade_total_charge_kg = ac1.number_input(
+                "自复叠总充注量 / kg",
+                value=auto_cascade.total_charge_kg,
+                min_value=0.001,
+            )
+            auto_cascade_separator_volume_l = ac2.number_input(
+                "高压分离器容积 / L",
+                value=auto_cascade.phase_separator_volume_m3 * 1000.0,
+                min_value=0.001,
+            )
+            auto_cascade_separator_efficiency_percent = ac3.number_input(
+                "名义分离效率 / %",
+                value=auto_cascade.phase_separator_efficiency * 100.0,
+                min_value=0.0,
+                max_value=100.0,
+            )
+            auto_cascade_internal_hx_ua_w_k = ac4.number_input(
+                "内部复叠换热器 UA / W·K⁻¹",
+                value=auto_cascade.internal_hx_ua_w_k,
+                min_value=0.001,
+            )
+            auto_cascade_internal_hx_wall_capacity_kj_k = st.number_input(
+                "内部复叠换热器壁面热容 / kJ·K⁻¹",
+                value=auto_cascade.internal_hx_wall_capacity_j_k / 1000.0,
+                min_value=0.001,
+            )
+            st.warning(
+                "R441A/R445A 的固定总组成物性可用于泡点、露点和温滑研究，但不等于自复叠分馏仿真。"
+                "自复叠仍需局部 x/y 组成、分离器液位及二元逐组分质量守恒；"
+                "局部支路的安全风险也不能由总组成分类代替。"
+            )
+        elif cycle_mode == RefrigerationCycleMode.ECONOMIZED_VAPOR_INJECTION:
+            st.warning(
+                "系统级等效可运行：液侧、控制、保护与热量趋势由下方等效基准回路求解；"
+                "闪蒸罐库存、第二节流阀、喷气质量/焓混合及局部冷媒点位不是本次等效求解的真实解。"
+            )
+            ev1, ev2, ev3, ev4 = st.columns(4)
+            evi_intermediate_pressure_ratio = ev1.number_input(
+                "经济器中间压力倍率",
+                value=evi.intermediate_pressure_ratio,
+                min_value=0.60,
+                max_value=1.60,
+            )
+            evi_nominal_injection_percent = ev2.number_input(
+                "名义喷气质量比例 / %",
+                value=evi.nominal_injection_fraction * 100.0,
+                min_value=0.0,
+                max_value=60.0,
+            )
+            evi_flash_tank_volume_l = ev3.number_input(
+                "闪蒸罐容积 / L",
+                value=evi.flash_tank_volume_m3 * 1000.0,
+                min_value=0.001,
+            )
+            evi_economizer_ua_w_k = ev4.number_input(
+                "经济器 UA / W·K⁻¹",
+                value=evi.economizer_ua_w_k,
+                min_value=0.001,
+            )
+        elif cycle_mode == RefrigerationCycleMode.PARALLEL_DUAL_CIRCUIT:
+            st.warning(
+                "系统级等效可运行：共享液侧、控制、保护与总热量趋势由下方等效基准回路求解；"
+                "两回路独立充注、压力库存、压缩机/EEV 分配及故障隔离状态不是本次等效求解的真实解。"
+            )
+            pc1, pc2, pc3 = st.columns(3)
+            parallel_circuit_count = 2
+            pc1.metric("独立制冷回路数量（固定）", "2")
+            pc1.caption(
+                "该模式语义固定为双回路；3–4 回路必须使用未来的多回路架构，"
+                "旧 JSON 不会在这里被静默接受。"
+            )
+            parallel_lead_lag_rotation_s = pc2.number_input(
+                "主从轮换周期 / s",
+                value=parallel.lead_lag_rotation_s,
+                min_value=0.0,
+            )
+            parallel_per_circuit_charge_kg = pc3.number_input(
+                "单回路名义充注量 / kg",
+                value=parallel.per_circuit_charge_kg,
+                min_value=0.001,
+            )
+        else:
+            st.warning(
+                "系统级等效仅使用 R744 亚临界参考预设计算液侧、控制、保护与热量趋势；"
+                "它不是跨临界气体冷却器、高侧压力优化或接收器库存的真实解。"
+                "充注与压力/冷媒边界由参考预设接管，EEV、压缩机和换热器参数仍取本页配置。"
+            )
+            tc1, tc2, tc3, tc4 = st.columns(4)
+            co2_high_side_pressure_mpa = tc1.number_input(
+                "高侧压力设定 / MPa(a)",
+                value=co2_cycle.high_side_pressure_setpoint_pa / 1.0e6,
+                min_value=7.378,
+                max_value=15.0,
+            )
+            co2_gas_cooler_approach_k = tc2.number_input(
+                "气体冷却器出口环境温差 / ℃",
+                value=co2_cycle.gas_cooler_outlet_approach_k,
+                min_value=0.1,
+            )
+            co2_receiver_volume_l = tc3.number_input(
+                "低压接收器容积 / L",
+                value=co2_cycle.receiver_volume_m3 * 1000.0,
+                min_value=0.001,
+            )
+            co2_ejector_enabled = tc4.checkbox(
+                "架构包含喷射器",
+                value=co2_cycle.ejector_enabled,
+            )
+            if co2_ejector_enabled:
+                st.error(
+                    "条件不支持：喷射器开启。当前等效层未建立引射、混合与分离守恒；"
+                    "提交后运行按钮将禁用。请关闭喷射器后运行系统级等效。"
+                )
+
         st.markdown("##### 液体回路拓扑")
         topology_col, tank_col, direct_col = st.columns(3)
         topology_options = ("混合水箱参与循环", "水箱旁通直通循环")
@@ -1055,7 +2087,51 @@ def _parameter_page(config: SimulationConfig) -> None:
             "环境温度 / °C",
             value=config.ambient_temperature_k - 273.15,
         )
-        refrigerant = c3.text_input("冷媒（CoolProp 名称）", config.refrigerant.name)
+        independent_condenser_sink = c2.checkbox(
+            "冷凝器使用独立外部热汇",
+            value=config.condenser_sink_temperature_k is not None,
+            help=(
+                "关闭时冷凝器热汇跟随系统环境温度；开启后可单独设置冷却水、"
+                "室外空气或受约束亚临界参考边界。该温度只进入冷凝器能量平衡，"
+                "不会改变水箱环境得热。"
+            ),
+        )
+        condenser_sink_c = c2.number_input(
+            "冷凝器外部热汇温度 / °C",
+            value=(
+                config.effective_condenser_sink_temperature_k - 273.15
+            ),
+            disabled=not independent_condenser_sink,
+            help=(
+                "R744 亚临界三区冷凝模型必须保留距临界点的物性余量；"
+                "不能通过抬高压力上限伪装跨临界运行。"
+            ),
+        )
+        if r744_reference_taken_over:
+            refrigerant = c3.text_input(
+                "等效基准冷媒（由 R744 参考预设接管）",
+                reference_refrigerant_config.name,
+                disabled=True,
+                help=(
+                    "运行时固定使用 R744 亚临界物性参考包络；该字段不代表已经建立"
+                    "跨临界气体冷却器与高侧压力优化模型。"
+                ),
+            )
+        elif system_equivalent_mode:
+            refrigerant = c3.text_input(
+                "等效基准冷媒（CoolProp 名称）",
+                config.refrigerant.name,
+                help=(
+                    "该顶层冷媒实际参与统一参考回路的物性计算；模式专属冷媒/组成"
+                    "仍只用于架构和名义参数披露。"
+                ),
+            )
+        else:
+            refrigerant = c3.text_input(
+                "冷媒（CoolProp 名称）",
+                config.refrigerant.name,
+                help="用于单级完整集总瞬态或双级有限中间库存的集总动态。",
+            )
         coolant = c3.text_input("冷却液（CoolProp 名称）", config.coolant.name)
         duration_s = c3.number_input("仿真时长 / s", value=config.solver.duration_s)
 
@@ -1074,7 +2150,7 @@ def _parameter_page(config: SimulationConfig) -> None:
         elif normalized_refrigerant in {"R744", "CO2", "CARBONDIOXIDE"}:
             st.warning(
                 "R744（二氧化碳）为 A1，但具有高系统压力和泄漏缺氧风险。"
-                "当前整机模型只支持临界点以下的亚临界冷凝，不支持跨临界气体冷却器循环。"
+                "当前 R744 配置仅使用亚临界冷凝参考包络，不支持跨临界压力解。"
             )
         elif normalized_refrigerant in {"R717", "NH3", "AMMONIA"}:
             st.error(
@@ -1117,10 +2193,22 @@ def _parameter_page(config: SimulationConfig) -> None:
             key=_COOLANT_CONFIRMATION_KEY,
         )
 
+        advanced_parameter_title = (
+            "等效基准部件参数（实际参与系统级等效求解）"
+            if system_equivalent_mode
+            else "制冷回路高级自定义（充注量、压力、EEV、压缩机与换热器）"
+        )
         with st.expander(
-            "制冷回路高级自定义（充注量、压力、EEV、压缩机与换热器）",
+            advanced_parameter_title,
             expanded=False,
         ):
+            if system_equivalent_mode:
+                st.info(
+                    "本区顶层冷媒参考、EEV、压缩机、蒸发器和冷凝器参数实际参与"
+                    "统一参考回路求解。它们用于液侧、控制、保护与热量趋势，不代表"
+                    "独立回路/级/支路的真实压力、点位或局部组成。模式专属充注与组成"
+                    "是聚合披露，不等同于本参考回路的冷媒库存。"
+                )
             st.warning(
                 "建议先加载匹配冷媒的完整整机预设，再进行小幅敏感性修改。"
                 "这些参数通过格式与范围校验不代表已经完成实测标定；修改任一项后，"
@@ -1137,60 +2225,81 @@ def _parameter_page(config: SimulationConfig) -> None:
             )
 
             with refrigerant_tab:
+                if r744_reference_taken_over:
+                    st.warning(
+                        "R744 模式运行时，整个“充注与压力”冷媒边界由内置亚临界"
+                        "R744 参考预设接管，因此下列值只读；EEV、压缩机、蒸发器和"
+                        "冷凝器仍按后续页签中的可编辑值参与系统级等效。"
+                    )
                 p1, p2, p3 = st.columns(3)
                 refrigerant_charge_kg = p1.number_input(
                     "冷媒充注量 / kg",
-                    value=config.refrigerant.charge_kg,
+                    value=reference_refrigerant_config.charge_kg,
                     step=0.01,
                     format="%.4f",
+                    disabled=r744_reference_taken_over,
                 )
                 low_line_volume_l = p1.number_input(
                     "低压侧管路容积 / L",
-                    value=config.refrigerant.low_line_volume_m3 * 1000.0,
+                    value=reference_refrigerant_config.low_line_volume_m3 * 1000.0,
                     step=0.1,
+                    disabled=r744_reference_taken_over,
                 )
                 high_line_volume_l = p1.number_input(
                     "高压侧管路容积 / L",
-                    value=config.refrigerant.high_line_volume_m3 * 1000.0,
+                    value=reference_refrigerant_config.high_line_volume_m3 * 1000.0,
                     step=0.1,
+                    disabled=r744_reference_taken_over,
                 )
                 maximum_condenser_subcool_k = p1.number_input(
                     "冷凝器最大过冷度 / ℃",
-                    value=config.refrigerant.maximum_condenser_subcool_k,
+                    value=reference_refrigerant_config.maximum_condenser_subcool_k,
                     step=0.5,
+                    disabled=r744_reference_taken_over,
                 )
                 low_pressure_trip_bar = p2.number_input(
                     "低压保护阈值 / bar(a)",
-                    value=config.refrigerant.low_pressure_trip_pa / 100_000.0,
+                    value=(
+                        reference_refrigerant_config.low_pressure_trip_pa
+                        / 100_000.0
+                    ),
                     step=0.1,
+                    disabled=r744_reference_taken_over,
                 )
                 running_low_pressure_bar = p2.number_input(
                     "运行低压锚点 / bar(a)",
                     value=(
-                        config.refrigerant.running_initial_low_pressure_pa
+                        reference_refrigerant_config.running_initial_low_pressure_pa
                         / 100_000.0
                     ),
                     step=0.1,
+                    disabled=r744_reference_taken_over,
                 )
                 high_pressure_trip_bar = p3.number_input(
                     "高压保护阈值 / bar(a)",
-                    value=config.refrigerant.high_pressure_trip_pa / 100_000.0,
+                    value=(
+                        reference_refrigerant_config.high_pressure_trip_pa
+                        / 100_000.0
+                    ),
                     step=0.1,
+                    disabled=r744_reference_taken_over,
                 )
                 running_high_pressure_bar = p3.number_input(
                     "运行高压锚点 / bar(a)",
                     value=(
-                        config.refrigerant.running_initial_high_pressure_pa
+                        reference_refrigerant_config.running_initial_high_pressure_pa
                         / 100_000.0
                     ),
                     step=0.1,
+                    disabled=r744_reference_taken_over,
                 )
                 minimum_condenser_outlet_approach_k = p3.number_input(
                     "冷凝器出口最低环境温差 / ℃",
                     value=(
-                        config.refrigerant.minimum_condenser_outlet_approach_k
+                        reference_refrigerant_config.minimum_condenser_outlet_approach_k
                     ),
                     step=0.1,
+                    disabled=r744_reference_taken_over,
                 )
                 st.caption(
                     "压力必须满足：低压保护 < 运行低压锚点 < 运行高压锚点 < 高压保护。"
@@ -1464,6 +2573,62 @@ def _parameter_page(config: SimulationConfig) -> None:
 
     if submitted:
         values = {
+            "cycle_mode": cycle_mode.value,
+            "two_stage_intermediate_pressure_ratio": (
+                two_stage_intermediate_pressure_ratio
+            ),
+            "two_stage_intercooler_effectiveness_percent": (
+                two_stage_intercooler_effectiveness_percent
+            ),
+            "two_stage_intercooler_approach_k": (
+                two_stage_intercooler_approach_k
+            ),
+            "two_stage_high_stage_displacement_ratio": (
+                two_stage_high_stage_displacement_ratio
+            ),
+            "two_stage_low_stage_efficiency_multiplier": (
+                two_stage_low_stage_efficiency_multiplier
+            ),
+            "two_stage_high_stage_efficiency_multiplier": (
+                two_stage_high_stage_efficiency_multiplier
+            ),
+            "cascade_high_stage_refrigerant": (
+                cascade_high_stage_refrigerant
+            ),
+            "cascade_low_stage_refrigerant": cascade_low_stage_refrigerant,
+            "cascade_interface_temperature_c": (
+                cascade_interface_temperature_c
+            ),
+            "cascade_approach_k": cascade_approach_k,
+            "cascade_low_stage_charge_kg": cascade_low_stage_charge_kg,
+            "cascade_high_stage_charge_kg": cascade_high_stage_charge_kg,
+            "auto_cascade_components": auto_cascade_components,
+            "auto_cascade_mass_fractions": auto_cascade_mass_fractions,
+            "auto_cascade_fixed_composition_reference": (
+                auto_cascade_fixed_composition_reference
+            ),
+            "auto_cascade_total_charge_kg": auto_cascade_total_charge_kg,
+            "auto_cascade_separator_volume_l": auto_cascade_separator_volume_l,
+            "auto_cascade_separator_efficiency_percent": (
+                auto_cascade_separator_efficiency_percent
+            ),
+            "auto_cascade_internal_hx_ua_w_k": (
+                auto_cascade_internal_hx_ua_w_k
+            ),
+            "auto_cascade_internal_hx_wall_capacity_kj_k": (
+                auto_cascade_internal_hx_wall_capacity_kj_k
+            ),
+            "evi_intermediate_pressure_ratio": evi_intermediate_pressure_ratio,
+            "evi_nominal_injection_percent": evi_nominal_injection_percent,
+            "evi_flash_tank_volume_l": evi_flash_tank_volume_l,
+            "evi_economizer_ua_w_k": evi_economizer_ua_w_k,
+            "parallel_circuit_count": parallel_circuit_count,
+            "parallel_lead_lag_rotation_s": parallel_lead_lag_rotation_s,
+            "parallel_per_circuit_charge_kg": parallel_per_circuit_charge_kg,
+            "co2_high_side_pressure_mpa": co2_high_side_pressure_mpa,
+            "co2_gas_cooler_approach_k": co2_gas_cooler_approach_k,
+            "co2_receiver_volume_l": co2_receiver_volume_l,
+            "co2_ejector_enabled": co2_ejector_enabled,
             "load_kw": load_kw,
             "tank_in_loop": tank_in_loop,
             "tank_l": tank_l,
@@ -1472,6 +2637,8 @@ def _parameter_page(config: SimulationConfig) -> None:
             "setpoint_c": setpoint_c,
             "initial_c": initial_c,
             "ambient_c": ambient_c,
+            "independent_condenser_sink": independent_condenser_sink,
+            "condenser_sink_c": condenser_sink_c,
             "duration_s": duration_s,
             "output_period_s": output_period_s,
             "min_on_s": min_on_s,
@@ -1596,6 +2763,9 @@ def _parameter_page(config: SimulationConfig) -> None:
 
 def _scenario_page(config: SimulationConfig) -> None:
     st.header("六场景动态仿真")
+    toolbar_feedback = st.session_state.pop("_toolbar_run_gate_feedback", None)
+    if isinstance(toolbar_feedback, str):
+        st.warning(toolbar_feedback)
     _prepare_persistent_widget(
         state_key="selected_scenario_id",
         widget_key="_selected_scenario_id_widget",
@@ -1643,36 +2813,154 @@ def _scenario_page(config: SimulationConfig) -> None:
             "冻结裕量仍为正时只能表述为风险上升，不能表述为已经冻结。"
         )
     units = _result_unit_controls()
+    current_specs = build_scenario_specs(config, scenario_id)
+    risk_confirmation_required = _scenario_specs_require_risk_confirmation(
+        config,
+        current_specs,
+    )
     protection_run_confirmed = True
-    if not config.protection.enabled:
+    confirmation_generation_key = (
+        f"_protection_confirmation_generation_{_config_short_hash(config)}_"
+        f"{scenario_id.value}"
+    )
+    confirmation_generation_value = st.session_state.get(
+        confirmation_generation_key,
+        0,
+    )
+    confirmation_generation = (
+        confirmation_generation_value
+        if isinstance(confirmation_generation_value, int)
+        else 0
+    )
+    if risk_confirmation_required:
         st.error(
-            "当前全局最终保护否决已关闭；所有结果仅用于风险分析，禁止据此绕过真实机组保护。"
+            "本次批次包含保护禁用条件；相关结果仅用于风险分析，"
+            "禁止据此绕过真实机组保护。每次启动批次都必须重新确认。"
         )
         protection_run_confirmed = st.checkbox(
             "我确认本次运行仅用于保护禁用风险分析",
             key=(
                 f"_protection_run_confirmed_{_config_short_hash(config)}_"
-                f"{scenario_id.value}"
+                f"{scenario_id.value}_{confirmation_generation}"
             ),
         )
-    if st.button(
-        "运行所选场景",
-        type="primary",
-        disabled=not protection_run_confirmed,
+    cycle_run_block_reason = _cycle_run_block_reason(config)
+    cycle_run_supported = cycle_run_block_reason is None
+    if cycle_run_block_reason is not None:
+        st.error(cycle_run_block_reason)
+    elif config.cycle.mode in _SYSTEM_EQUIVALENT_CYCLE_MODES:
+        st.warning(
+            "本模式按系统级等效运行：可评价液侧、控制、保护与热量趋势；"
+            "冷媒压力、循环点位和局部组成不属于真实专属架构解。"
+        )
+    raw_checkpoint = st.session_state.get(_BATCH_CHECKPOINT_KEY)
+    checkpoint = _matching_batch_checkpoint(config, scenario_id)
+    if (
+        checkpoint is not None
+        and not _checkpoint_matches_current_specs(checkpoint, current_specs)
     ):
+        checkpoint = None
+    checkpoint_context = _validated_checkpoint_context(raw_checkpoint)
+    checkpoint_conflict = raw_checkpoint is not None and checkpoint is None
+    if checkpoint_conflict:
+        if checkpoint_context is None:
+            st.error(
+                "检测到损坏或已过期的未完成批次检查点。"
+                "为防止覆盖其他结果，必须先明确丢弃该检查点。"
+            )
+            st.button(
+                "丢弃损坏的未完成检查点",
+                key="_discard_corrupt_batch_checkpoint",
+                on_click=_discard_batch_checkpoint,
+            )
+        else:
+            checkpoint_config, checkpoint_scenario_id = checkpoint_context
+            st.warning(
+                "检测到另一配置或场景的未完成批次。当前页面不会覆盖它；"
+                "请先载入该检查点继续，或明确放弃它。"
+            )
+            recovery_cols = st.columns(2)
+            recovery_cols[0].button(
+                "载入未完成批次配置",
+                key="_load_mismatched_batch_checkpoint",
+                on_click=_load_checkpoint_context,
+                args=(
+                    checkpoint_config.model_dump_json(),
+                    checkpoint_scenario_id.value,
+                ),
+                width="stretch",
+            )
+            recovery_cols[1].button(
+                "放弃此未完成批次",
+                key="_discard_mismatched_batch_checkpoint",
+                on_click=_discard_batch_checkpoint,
+                width="stretch",
+            )
+    if checkpoint is not None:
+        st.warning(
+            "上一次批量运行未完成；"
+            f"已保存 {checkpoint['completed_cases']}/{checkpoint['total_cases']} 个工况。"
+            "继续运行时会直接复用检查点中的已完成工况，不依赖缓存，"
+            "也不会把部分批次标记为完整结果。"
+        )
+    previous_archive = st.session_state.get(_PREVIOUS_BATCH_ARCHIVE_KEY)
+    if previous_archive is not None:
+        if _validated_previous_batch_archive(previous_archive) is None:
+            st.error(
+                "旧完整结果归档损坏，已停止恢复操作；"
+                "当前未完成检查点仍会原样保留。"
+            )
+            st.button(
+                "丢弃损坏的旧结果归档",
+                key="_discard_corrupt_previous_batch_archive",
+                on_click=_discard_previous_batch_archive,
+            )
+        else:
+            st.caption("上一次完整批次已隔离保存，不参与当前 KPI 与报告判定。")
+            st.button(
+                "恢复上一次完整结果（保留未完成检查点）",
+                key="_restore_previous_batch",
+                on_click=_restore_previous_batch,
+            )
+    run_button_label = (
+        "继续未完成批次"
+        if checkpoint is not None
+        else "运行所选场景"
+    )
+    if st.button(
+        run_button_label,
+        type="primary",
+        disabled=(
+            not protection_run_confirmed
+            or not cycle_run_supported
+            or checkpoint_conflict
+        ),
+    ):
+        if risk_confirmation_required:
+            st.session_state[confirmation_generation_key] = (
+                confirmation_generation + 1
+            )
+        _archive_current_batch_before_run()
         with st.spinner("正在执行分段刚性积分与离散控制……"):
             batch = _run_batch(config, scenario_id)
-        st.session_state.last_batch = batch
-        st.session_state.last_batch_config_json = config.model_dump_json()
-        _record_batch_identity(config, scenario_id)
+        _commit_completed_batch(config, scenario_id, batch)
+        st.rerun()
 
     batch = st.session_state.get("last_batch")
     if batch is None:
         st.caption("尚无结果。相同配置与场景会复用缓存。")
         return
+    if st.session_state.get("_previous_batch_display_active") is True:
+        st.info(
+            "当前明确显示的是上一次完整批次；未完成检查点仍单独保留，"
+            "不属于下方 KPI 与报告结果。"
+        )
     batch_config = _batch_base_config(batch)
     if batch_config is None:
-        st.error("该批次缺少可复现配置或场景元数据，请重新运行所选场景。")
+        st.error(
+            "该批次不完整，或缺少可复现配置/场景元数据；"
+            "为避免把部分工况当成完整结论，请重新运行所选场景。"
+        )
         return
     _render_batch_identity(batch, batch_config)
     if batch.scenario_id != scenario_id:
@@ -1684,7 +2972,7 @@ def _scenario_page(config: SimulationConfig) -> None:
             f"明确查看旧批次：{SCENARIO_NAMES[batch.scenario_id]}",
             key=(
                 f"_show_old_batch_"
-                f"{st.session_state.get('last_batch_metadata', {}).get('run_id', _config_short_hash(batch_config))}_"
+                f"{_last_batch_metadata_record().get('run_id', _config_short_hash(batch_config))}_"
                 f"{batch.scenario_id.value}_while_"
                 f"{scenario_id.value}"
             ),
@@ -1748,7 +3036,10 @@ def _result_view_page(config: SimulationConfig, route: str) -> None:
         return
     batch_config = _batch_base_config(batch)
     if batch_config is None:
-        st.error("该批次缺少可复现配置或场景元数据，请重新运行所选场景。")
+        st.error(
+            "该批次不完整，或缺少可复现配置/场景元数据；"
+            "为避免把部分工况当成完整结论，请重新运行所选场景。"
+        )
         return
     _render_batch_identity(batch, batch_config)
     if _batch_uses_older_config(config):
@@ -1783,6 +3074,164 @@ def _result_view_page(config: SimulationConfig, route: str) -> None:
     )
 
 
+def _analysis_workbench_page(config: SimulationConfig) -> None:
+    st.header("分析工作台")
+    st.caption(
+        "在同一归档批次内比较工况，并从已保存样本检查 P-h 循环、保护边界和能量去向。"
+        "图中不补造求解器未保存的中间点，也不把集总状态解释为空间 CFD 场。"
+    )
+    units = _result_unit_controls()
+    batch = st.session_state.get("last_batch")
+    if batch is None:
+        st.info("尚无仿真结果。请先在“场景选择”中运行一个场景。")
+        return
+    batch_config = _batch_base_config(batch)
+    if batch_config is None:
+        st.error("该批次缺少可复现配置或场景元数据，请重新运行所选场景。")
+        return
+    _render_batch_identity(batch, batch_config)
+    if _batch_uses_older_config(config):
+        st.warning("当前表单参数已修改；分析工作台仍使用产生该批次的归档配置。")
+
+    frames: dict[str, pd.DataFrame] = {}
+    effective_configs: dict[str, SimulationConfig] = {}
+    event_times: dict[str, float | None] = {}
+    for label, result in batch.runs.items():
+        spec = batch.specs.get(label)
+        if spec is None:
+            continue
+        frames[label] = result.time_series
+        effective_configs[label] = build_effective_config(batch_config, spec)
+        event_times[label] = resolved_result_event_time_s(result, spec)
+
+    if not frames:
+        st.info("该批次没有可分析的工况记录。")
+        return
+    metadata = _last_batch_metadata_record()
+    run_id = str(metadata.get("run_id", _config_short_hash(batch_config)))
+    comparison_controls = st.columns([1.15, 0.85], vertical_alignment="bottom")
+    metric = comparison_controls[0].selectbox(
+        "批次对比变量",
+        tuple(COMPARISON_METRIC_LABELS),
+        format_func=COMPARISON_METRIC_LABELS.get,
+        key="analysis_comparison_metric",
+    )
+    alignment_available = all(
+        event_times.get(label) is not None for label in frames
+    )
+    align_to_event = comparison_controls[1].checkbox(
+        "以场景事件时刻为 0 对齐",
+        value=alignment_available,
+        disabled=not alignment_available,
+        key=f"analysis_align_{run_id}",
+        help=(
+            "只移动横轴，不插值或改变保存值。启动场景没有一次性事件，因此不可用。"
+        ),
+    )
+    st.plotly_chart(
+        batch_case_comparison_figure(
+            frames,
+            effective_configs,
+            event_times,
+            metric,
+            units,
+            align_to_event=align_to_event,
+        ),
+        width="stretch",
+        key="analysis_batch_comparison_chart",
+    )
+
+    st.markdown("#### 单工况状态空间与能量路径")
+    labels = list(frames)
+    preferred_label = st.session_state.get("last_selected_case")
+    default_index = labels.index(preferred_label) if preferred_label in labels else 0
+    label = st.selectbox(
+        "分析工况",
+        labels,
+        index=default_index,
+        key=f"analysis_case_{run_id}",
+    )
+    st.session_state.last_selected_case = label
+    frame = frames[label]
+    result = batch.runs[label]
+    effective_config = effective_configs[label]
+    if frame.empty:
+        st.error(f"{label} 没有有效时序记录：{result.diagnostics.message}")
+        return
+    if result_is_incomplete(result):
+        st.warning("该工况仅有部分轨迹；以下图只用于失败前状态诊断。")
+
+    if "time_s" not in frame:
+        st.error("该工况缺少 time_s 保存字段，无法选择样本或生成状态空间视图。")
+        return
+    sample_times = pd.to_numeric(frame["time_s"], errors="coerce")
+    valid_sample_indices = [
+        index
+        for index, value in enumerate(sample_times)
+        if pd.notna(value) and isfinite(float(value))
+    ]
+    if not valid_sample_indices:
+        st.error("该工况的 time_s 全部为缺测值，无法选择有效保存样本。")
+        return
+
+    sample_key_suffix = sha256(f"{run_id}:{label}".encode("utf-8")).hexdigest()[:10]
+    sample_position = st.slider(
+        "分析样本序号",
+        min_value=0,
+        max_value=len(valid_sample_indices) - 1,
+        value=len(valid_sample_indices) - 1,
+        step=1,
+        key=f"analysis_sample_{sample_key_suffix}",
+        help="选择求解器已经保存的离散样本；不会在两个样本之间平滑插值。",
+    )
+    sample_index = valid_sample_indices[sample_position]
+    sample_time_s = float(sample_times.iloc[sample_index])
+    sample_time = float(units.time_from_s(sample_time_s))
+    st.caption(
+        f"当前选择：第 {sample_index + 1}/{len(frame)} 个保存样本，"
+        f"时间 {sample_time:.4g} {units.time}。"
+    )
+    with st.container(key="analysis_two_panel"):
+        state_space, energy_flow = st.columns(2, gap="small")
+        with state_space:
+            st.plotly_chart(
+                cycle_ph_figure(frame, sample_index, units),
+                width="stretch",
+                key="analysis_cycle_ph_chart",
+            )
+            st.caption(
+                "彩色虚线是 P1–P4 历史运行轨迹，深色闭合线是当前连接顺序；压力轴为对数轴，"
+                "未叠加饱和穹顶或厂家性能地图。"
+                "停机或路径状态缺失时不显示当前状态环，也不会把高侧露点代理误写成排气点。"
+            )
+        with energy_flow:
+            st.plotly_chart(
+                instantaneous_energy_flow_figure(frame, sample_index, units),
+                width="stretch",
+                key="analysis_energy_flow_chart",
+            )
+            st.caption(
+                "流线宽度来自选定保存样本的热功率/储能项；“功率差未闭合”会暴露局部记录不一致，"
+                "但不能替代求解诊断中的总能量残差。“压缩机对冷媒做功”也不是整机输入电功率。"
+            )
+
+    st.markdown("#### 保护边界总览")
+    if not effective_config.protection.enabled:
+        st.error(
+            "该归档工况禁用了最终保护否决；热图只能表示越过配置阈值，不能表示保护已实际跳机。"
+        )
+    st.plotly_chart(
+        protection_margin_heatmap_figure(frame, effective_config, units),
+        width="stretch",
+        key="analysis_protection_margin_chart",
+    )
+    st.caption(
+        "归一化裕量 0 表示到达当前配置的跳机边界，负值表示越界；1 是各通道的参考安全点，"
+        "黑色 × 同时标出已到达或越过边界的保存样本，风险判断不只依赖红绿色。"
+        "不是统一概率或认证安全等级。低流量和防冻延时仍以离散控制与事件日志为准。"
+    )
+
+
 def _diagnostics_page(
     config: SimulationConfig,
     units: DisplayUnits,
@@ -1799,7 +3248,10 @@ def _diagnostics_page(
         return
     archive_config = _batch_base_config(batch)
     if archive_config is None:
-        st.error("该批次缺少可复现配置或场景元数据，请重新运行所选场景后再导出。")
+        st.error(
+            "该批次不完整，或缺少可复现配置/场景元数据；"
+            "为避免导出部分工况，请重新运行所选场景后再导出。"
+        )
         return
     _render_batch_identity(batch, archive_config)
     if view in {"all", "diagnostics"}:
@@ -1836,7 +3288,7 @@ def _diagnostics_page(
         archive = build_result_archive(
             archive_config,
             batch,
-            batch_metadata=st.session_state.get("last_batch_metadata"),
+            batch_metadata=_last_batch_metadata_record(),
         )
         st.download_button(
             "下载完整结果 ZIP",
@@ -1859,7 +3311,10 @@ def _report_page(config: SimulationConfig) -> None:
         return
     batch_config = _batch_base_config(batch)
     if batch_config is None:
-        st.error("该批次缺少可复现配置或场景元数据，请重新运行所选场景。")
+        st.error(
+            "该批次不完整，或缺少可复现配置/场景元数据；"
+            "为避免把部分工况当成完整结论，请重新运行所选场景。"
+        )
         return
     _render_batch_identity(batch, batch_config)
     labels = list(batch.runs)
@@ -2062,34 +3517,71 @@ def _dashboard_snapshot(config: SimulationConfig) -> tuple[OverviewSnapshot, Sim
         selected_label=selected_label,
         selected_scenario_id=_selected_scenario_id(),
         display_units=_session_display_units(),
+        cycle_summary_config=(config if _batch_uses_older_config(config) else None),
     )
     return snapshot, snapshot_config
 
 
-def _run_from_toolbar(config: SimulationConfig) -> None:
+def _toolbar_run_block_reason(config: SimulationConfig) -> str | None:
+    cycle_reason = _cycle_run_block_reason(config)
+    if cycle_reason is not None:
+        return cycle_reason
+    if not config.protection.enabled:
+        return "最终保护否决已禁用；请到场景页明确确认风险后运行。"
     scenario_id = _selected_scenario_id()
+    specs = build_scenario_specs(config, scenario_id)
+    if not specs:
+        return "当前场景未生成任何工况，无法从工具栏运行。"
+    if _scenario_specs_require_risk_confirmation(config, specs):
+        return (
+            "当前场景包含“保护禁用”的分析性工况；"
+            "工具栏禁止绕过风险确认，请到场景页明确确认后运行。"
+        )
+    raw_checkpoint = st.session_state.get(_BATCH_CHECKPOINT_KEY)
+    if raw_checkpoint is not None:
+        checkpoint = _matching_batch_checkpoint(config, scenario_id)
+        if (
+            checkpoint is None
+            or not _checkpoint_matches_current_specs(checkpoint, specs)
+        ):
+            return (
+                "存在另一配置、场景或版本的未完成检查点；"
+                "请到场景页明确恢复或放弃后再运行。"
+            )
+    return None
+
+
+def _run_from_toolbar(config: SimulationConfig) -> None:
+    run_block_reason = _toolbar_run_block_reason(config)
+    if run_block_reason is not None:
+        st.session_state[_DASHBOARD_ROUTE_KEY] = "六场景动态仿真"
+        st.session_state["_toolbar_run_gate_feedback"] = run_block_reason
+        st.rerun()
+        return
+    scenario_id = _selected_scenario_id()
+    _archive_current_batch_before_run()
     with st.spinner("正在执行分段刚性积分与离散控制……"):
         batch = _run_batch(config, scenario_id)
-    st.session_state.last_batch = batch
-    st.session_state.last_batch_config_json = config.model_dump_json()
-    _record_batch_identity(config, scenario_id)
+    _commit_completed_batch(config, scenario_id, batch)
     st.rerun()
 
 
 def _render_topbar(config: SimulationConfig) -> None:
     batch = st.session_state.get("last_batch")
-    metadata_record = st.session_state.get("last_batch_metadata", {})
+    metadata_record = _last_batch_metadata_record()
     batch_id = metadata_record.get("run_id", "未运行")
-    version = _package_version("liquid-cooling-dynamic-sim", "0.1.0")
+    version = SOFTWARE_VERSION
     with st.container(key="dashboard_topbar"):
         version_col, spacer, batch_col, export_col, run_col, settings_col = st.columns(
             [1.15, 4.3, 1.75, 1.35, 1.2, 0.45],
             vertical_alignment="center",
         )
         with version_col:
-            st.badge(f"研发版  v{version}", color="gray")
+            st.badge(f"研发版  {version}", color="gray")
         with spacer:
-            st.caption("控制导向 · 混合动态模型")
+            st.caption(
+                f"控制导向 · 混合动态模型 · {_CYCLE_MODE_LABELS[config.cycle.mode]}"
+            )
         with batch_col:
             st.markdown(f"<span class='lc-batch-id'>批次ID：{escape(str(batch_id))}</span>", unsafe_allow_html=True)
         with export_col:
@@ -2112,7 +3604,10 @@ def _render_topbar(config: SimulationConfig) -> None:
                 else:
                     archive_config = _batch_base_config(batch)
                     if archive_config is None:
-                        st.warning("最近批次缺少复现配置，请重新运行后导出。")
+                        st.warning(
+                            "最近批次不完整，或缺少复现配置/场景元数据；"
+                            "请重新运行后再导出完整结果。"
+                        )
                     else:
                         archive = build_result_archive(
                             archive_config,
@@ -2128,16 +3623,17 @@ def _render_topbar(config: SimulationConfig) -> None:
                         )
                 st.caption("解读报告可在左侧“报告与导出”页面生成。")
         with run_col:
+            run_block_reason = _toolbar_run_block_reason(config)
             if st.button(
                 "运行仿真",
                 key="toolbar_run_simulation",
                 type="primary",
                 icon=":material/play_circle:",
-                disabled=not config.protection.enabled,
+                disabled=run_block_reason is not None,
                 width="stretch",
                 help=(
-                    "保护禁用时请到场景页明确确认风险后运行。"
-                    if not config.protection.enabled
+                    run_block_reason
+                    if run_block_reason is not None
                     else "运行当前选中的场景"
                 ),
             ):
@@ -2179,6 +3675,7 @@ def _render_config_transfer(config: SimulationConfig) -> None:
             imported_preset = match_preset(imported)
             if imported_preset is not None:
                 st.session_state[_PRESET_SELECTOR_KEY] = imported_preset.id.value
+                st.session_state[_LAST_LOADED_PRESET_KEY] = imported_preset.id.value
             st.session_state.pop(_PARAMETER_APPLY_FEEDBACK_KEY, None)
             st.session_state[_IMPORT_CONFIG_FEEDBACK_KEY] = (
                 "判定：配置校验通过并已导入。"
@@ -2207,7 +3704,7 @@ def _render_sidebar(
     # configuration that produced the displayed batch.
     status_config = status_config or config
     with st.sidebar.container(key="sidebar_brand"):
-        st.markdown("## :material/ac_unit: 液冷系统动态仿真网页工具")
+        st.markdown(f"## :material/ac_unit: {SOFTWARE_NAME}")
     with st.sidebar.container(key="dashboard_nav"):
         _sidebar_nav_button("概览", _OVERVIEW_ROUTE, ":material/dashboard:", current_route)
         with st.expander(
@@ -2242,6 +3739,7 @@ def _render_sidebar(
                 ("时序曲线", ":material/show_chart:"),
                 ("云图总览", ":material/grid_view:"),
                 ("点位数据", ":material/data_object:"),
+                ("分析工作台", ":material/insights:"),
                 ("事件日志", ":material/event_note:"),
                 ("诊断信息", ":material/troubleshoot:"),
             ):
@@ -2333,8 +3831,12 @@ def _render_overview_page(
     with st.container(key="overview_heading"):
         st.header("概览")
     st.markdown(_overview_summary_html(snapshot), unsafe_allow_html=True)
-    if _batch_uses_older_config(config):
-        st.warning("当前表单参数已修改；概览中的结果仍来自最近一次仿真批次，不会自动重算。")
+    batch_is_stale = _batch_uses_older_config(config)
+    if batch_is_stale:
+        st.warning(
+            "当前冷媒/充注摘要与结构图按已保存的新配置显示；关键状态、保护和 KPI "
+            "仍来自最近一次仿真批次，不会把旧结果冒充为当前配置的计算结果。"
+        )
 
     batch = st.session_state.get("last_batch")
     result = (
@@ -2347,6 +3849,7 @@ def _render_overview_page(
         spec = batch.specs.get(snapshot.result_label)
         if spec is not None:
             effective_config = build_effective_config(snapshot_config, spec)
+    architecture_config = config if batch_is_stale else effective_config
 
     middle = st.container(key="overview_middle").columns(
         [1.58, 1.0, 0.94], gap="small", vertical_alignment="top"
@@ -2354,8 +3857,9 @@ def _render_overview_page(
     with middle[0]:
         with st.container(border=True, key="overview_architecture"):
             st.markdown("#### 系统结构与控制层级")
-            architecture = system_architecture_figure(effective_config)
-            architecture.update_layout(height=300)
+            if batch_is_stale and snapshot.has_result:
+                st.caption("当前配置拓扑；右侧状态与下方 KPI 属于最近保存批次。")
+            architecture = system_architecture_figure(architecture_config)
             st.plotly_chart(
                 architecture,
                 config={"displayModeBar": False, "responsive": True},
@@ -2436,20 +3940,32 @@ def _render_overview_page(
                     )
     with bottom[2]:
         with st.container(border=True, key="overview_refrigerant_loop"):
+            system_equivalent_loop = bool(
+                result is not None
+                and is_system_equivalent_cycle_frame(result.time_series)
+            )
             header_col, selector_col = st.columns([1.8, 1.0], vertical_alignment="center")
             with header_col:
-                st.markdown("#### 冷媒回路云图（当前）")
-            with selector_col:
-                variable = st.selectbox(
-                    "显示变量",
-                    options=("pressure", "temperature"),
-                    format_func=lambda value: {
-                        "pressure": "压力",
-                        "temperature": "温度",
-                    }[value],
-                    key="overview_loop_variable",
-                    label_visibility="collapsed",
+                st.markdown(
+                    "#### 高级循环等效状态（当前）"
+                    if system_equivalent_loop
+                    else "#### 冷媒回路云图（当前）"
                 )
+            with selector_col:
+                if system_equivalent_loop:
+                    st.caption("系统总量 / 架构记账")
+                    variable = "pressure"
+                else:
+                    variable = st.selectbox(
+                        "显示变量",
+                        options=("pressure", "temperature"),
+                        format_func=lambda value: {
+                            "pressure": "压力",
+                            "temperature": "温度",
+                        }[value],
+                        key="overview_loop_variable",
+                        label_visibility="collapsed",
+                    )
             if result is None:
                 st.info("尚无结果：运行仿真后显示实际末端点位状态。")
             else:
@@ -2474,7 +3990,7 @@ def _render_overview_page(
 
 
 def _render_footer() -> None:
-    app_version = _package_version("liquid-cooling-dynamic-sim", "0.1.0")
+    app_version = SOFTWARE_VERSION
     streamlit_version = _package_version("streamlit")
     python_version = platform.python_version()
     st.markdown(
@@ -2492,10 +4008,11 @@ def _render_footer() -> None:
 # Keep the historic automation contract available to AppTest and keyboard users.
 # The visible desktop navigation uses real buttons and writes ``dashboard_route``.
 with st.container(key="legacy_app_contract"):
-    st.title("液冷系统控制导向动态仿真原型")
+    st.title(SOFTWARE_NAME)
     st.warning(DISCLAIMER)
 
 config = _current_config()
+_promote_complete_batch_checkpoint(config)
 st.sidebar.radio(
     "页面",
     _LEGACY_PAGE_OPTIONS,
@@ -2527,6 +4044,8 @@ elif page == "六场景动态仿真":
     _scenario_page(config)
 elif page in {"时序曲线", "云图总览", "点位数据"}:
     _result_view_page(config, page)
+elif page == "分析工作台":
+    _analysis_workbench_page(config)
 elif page == "求解诊断":
     _diagnostics_page(config, _session_display_units())
 elif page == "事件日志":

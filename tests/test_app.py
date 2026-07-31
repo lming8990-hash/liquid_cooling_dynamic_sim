@@ -120,7 +120,14 @@ class StreamlitAppTests(unittest.TestCase):
         app.run()
         app.radio[0].set_value(app.radio[0].options[1]).run()
         app.selectbox[0].set_value(ScenarioId.LOW_FLOW_FREEZE).run()
-        app.button[0].click().run(timeout=30)
+        next(
+            item
+            for item in app.checkbox
+            if item.label == "我确认本次运行仅用于保护禁用风险分析"
+        ).set_value(True).run()
+        next(
+            item for item in app.button if item.label == "运行所选场景"
+        ).click().run(timeout=30)
 
         self.assertEqual(app.exception, [])
         batch = app.session_state["last_batch"]
@@ -177,6 +184,114 @@ class StreamlitAppTests(unittest.TestCase):
         app.radio[0].set_value("求解诊断").run()
         self.assertEqual(app.exception, [])
         self.assertTrue(any("请先" in item.value for item in app.info))
+
+    def test_system_equivalent_modes_expose_the_reference_solver_controls(self) -> None:
+        app = AppTest.from_file("app.py", default_timeout=30).run()
+        capability = next(
+            item.value
+            for item in app.dataframe
+            if "求解状态" in item.value.columns
+        )
+        equivalent_rows = capability[
+            capability["循环模式"].isin(
+                (
+                    "双独立回路并联",
+                    "经济器喷气增焓",
+                    "复叠式双回路",
+                    "自复叠（组分分离）",
+                    "R744 跨临界",
+                )
+            )
+        ]
+        self.assertEqual(len(equivalent_rows), 5)
+        self.assertEqual(
+            set(equivalent_rows["求解状态"]),
+            {"可运行（系统级等效）"},
+        )
+        two_stage_row = capability.loc[
+            capability["循环模式"] == "双级压缩（中间冷却）"
+        ].iloc[0]
+        self.assertEqual(two_stage_row["求解状态"], "可运行（集总双级动态）")
+        self.assertIn("有限中间库存", two_stage_row["模型边界"])
+        self.assertIn("两级独立调速", two_stage_row["模型边界"])
+        cycle_selector = next(
+            item for item in app.selectbox if item.label == "循环模式"
+        )
+
+        cycle_selector.set_value("auto_cascade").run()
+
+        self.assertEqual(app.exception, [])
+        self.assertIn(
+            "等效基准冷媒（CoolProp 名称）",
+            [item.label for item in app.text_input],
+        )
+        self.assertIn(
+            "等效基准部件参数（实际参与系统级等效求解）",
+            [item.label for item in app.expander],
+        )
+        property_reference = next(
+            item
+            for item in app.selectbox
+            if item.label == "载入固定组成物性参考候选"
+        )
+        self.assertTrue(any("R441A" in option for option in property_reference.options))
+        self.assertTrue(any("R445A" in option for option in property_reference.options))
+        self.assertTrue(
+            any("实际参与" in item.value and "真实压力" in item.value for item in app.info)
+        )
+
+        cycle_selector = next(
+            item for item in app.selectbox if item.label == "循环模式"
+        )
+        cycle_selector.set_value("parallel_dual_circuit").run()
+
+        self.assertEqual(app.exception, [])
+        self.assertNotIn(
+            "独立制冷回路数量",
+            [item.label for item in app.number_input],
+        )
+        fixed_count = next(
+            item
+            for item in app.metric
+            if item.label == "独立制冷回路数量（固定）"
+        )
+        self.assertEqual(fixed_count.value, "2")
+
+    def test_r744_ejector_is_an_explicit_run_block(self) -> None:
+        app = AppTest.from_file("app.py", default_timeout=30).run()
+        cycle_selector = next(
+            item for item in app.selectbox if item.label == "循环模式"
+        )
+        cycle_selector.set_value("transcritical_co2").run()
+
+        reference_name = next(
+            item
+            for item in app.text_input
+            if item.label == "等效基准冷媒（由 R744 参考预设接管）"
+        )
+        self.assertEqual(reference_name.value, "R744")
+        self.assertTrue(reference_name.disabled)
+        charge = next(
+            item for item in app.number_input if item.label == "冷媒充注量 / kg"
+        )
+        self.assertTrue(charge.disabled)
+
+        ejector = next(
+            item for item in app.checkbox if item.label == "架构包含喷射器"
+        )
+        ejector.set_value(True).run()
+        self.assertTrue(any("条件不支持：喷射器开启" in item.value for item in app.error))
+
+        submit = next(
+            item for item in app.button if item.label == "应用并校验参数"
+        )
+        submit.click().run()
+        self.assertEqual(app.exception, [])
+        run_button = next(
+            item for item in app.button if item.label == "运行仿真"
+        )
+        self.assertTrue(run_button.disabled)
+        self.assertIn("喷射器开启条件暂不支持", run_button.help)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,11 @@ import zipfile
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
-from liquid_cooling_sim.config import ScenarioId, default_config
+from liquid_cooling_sim.config import (
+    RefrigerationCycleMode,
+    ScenarioId,
+    default_config,
+)
 from liquid_cooling_sim.engine import ScenarioSpec, SimulationResult, SolverDiagnostics
 from liquid_cooling_sim.export import build_result_archive
 from liquid_cooling_sim.reporting import assess_result, build_technical_report
@@ -245,7 +249,7 @@ class ResultIdentityAndStaleBatchTests(unittest.TestCase):
         self.assertIn("KPI 对比", {item.value for item in app.subheader})
         self.assertGreater(len(app.get("plotly_chart")), 0)
 
-    def test_overview_keeps_archived_topology_and_control_period_after_form_edits(
+    def test_overview_uses_current_topology_but_keeps_archived_evidence_after_edits(
         self,
     ) -> None:
         archived_config, batch = startup_batch()
@@ -271,7 +275,11 @@ class ResultIdentityAndStaleBatchTests(unittest.TestCase):
 
         self.assertEqual(app.exception, [])
         self.assertTrue(
-            any("当前表单参数已修改" in item.value for item in app.warning)
+            any(
+                "结构图按已保存的新配置显示" in item.value
+                and "KPI 仍来自最近一次仿真批次" in item.value
+                for item in app.warning
+            )
         )
 
         chart_specs = [
@@ -289,9 +297,9 @@ class ResultIdentityAndStaleBatchTests(unittest.TestCase):
             str(annotation.get("text", ""))
             for annotation in architecture["layout"]["annotations"]
         )
-        self.assertIn("液体回路 · 水箱旁通", architecture_text)
-        self.assertIn("直通回路<br>等效库存 3 L", architecture_text)
-        self.assertNotIn("混合水箱", architecture_text)
+        self.assertIn("液体回路 · 水箱参与", architecture_text)
+        self.assertIn("混合水箱", architecture_text)
+        self.assertNotIn("直通回路<br>等效库存 3 L", architecture_text)
 
         status_rows = [
             item.value
@@ -303,6 +311,69 @@ class ResultIdentityAndStaleBatchTests(unittest.TestCase):
         )
         self.assertIn("<strong>2 s</strong>", control_period_row)
         self.assertNotIn("<strong>7 s</strong>", control_period_row)
+
+    def test_system_equivalent_edit_uses_current_topology_but_keeps_saved_evidence(
+        self,
+    ) -> None:
+        archived_config, batch = startup_batch()
+        app = AppTest.from_file("app.py", default_timeout=30)
+        app.session_state["config_json"] = archived_config.model_dump_json()
+        app.session_state["last_batch_config_json"] = (
+            archived_config.model_dump_json()
+        )
+        app.session_state["last_batch"] = batch
+        app.session_state["last_batch_metadata"] = {
+            "run_id": "run-before-auto-cascade-preview",
+            "created_at_utc": "2026-07-22T00:00:00Z",
+        }
+        app.run()
+
+        preview_config = archived_config.model_copy(deep=True)
+        preview_config.cycle.mode = RefrigerationCycleMode.AUTO_CASCADE
+        preview_config.cycle.auto_cascade.total_charge_kg = 1.6
+        app.session_state["config_json"] = preview_config.model_dump_json()
+        app.run()
+
+        self.assertEqual(app.exception, [])
+        self.assertTrue(
+            any(
+                "结构图按已保存的新配置显示" in item.value
+                and "KPI 仍来自最近一次仿真批次" in item.value
+                for item in app.warning
+            )
+        )
+        summary_html = next(
+            item.value
+            for item in app.markdown
+            if item.value.startswith("<div class='lc-overview-grid'>")
+        )
+        self.assertIn("R134a 55% + R23 45%", summary_html)
+        self.assertIn("1.600", summary_html)
+
+        chart_specs = [
+            json.loads(element.proto.spec) for element in app.get("plotly_chart")
+        ]
+        architecture = next(
+            chart
+            for chart in chart_specs
+            if any(
+                "自复叠单一总充注" in str(annotation.get("text", ""))
+                for annotation in chart.get("layout", {}).get("annotations", [])
+            )
+        )
+        architecture_text = " ".join(
+            str(annotation.get("text", ""))
+            for annotation in architecture["layout"]["annotations"]
+        )
+        self.assertIn("高压相分离器", architecture_text)
+        self.assertNotIn("单级完整瞬态", architecture_text)
+
+        key_status = next(
+            item.value
+            for item in app.dataframe
+            if list(item.value.columns) == ["参数", "当前值", "最近趋势"]
+        )
+        self.assertNotEqual(key_status.loc[0, "当前值"], "--")
 
     def test_numerical_quality_failure_is_red_on_result_page(self) -> None:
         app = self._seeded_app(
