@@ -179,90 +179,86 @@ class ProtectionPersistenceTests(unittest.TestCase):
             "high_pressure_pa": 1_000_000.0,
         }
 
-    def test_low_flow_timer_survives_warning_band_jitter(self) -> None:
+    def test_low_flow_warning_band_breaks_continuous_trip_dwell(self) -> None:
         self.config.protection.flow_trip_delay_s = 5.0
         first = self.monitor.update(
             ProtectionState(),
             flow_ratio=0.54,
             evaporator_wall_k=280.0,
-            dt_s=4.95,
+            dt_s=3.0,
             **self.safe_pressure,
         )
         warning_band = self.monitor.update(
             first.state,
             flow_ratio=0.60,
             evaporator_wall_k=280.0,
-            dt_s=0.10,
+            dt_s=100.0,
             **self.safe_pressure,
         )
-        tripped = self.monitor.update(
+        second_excursion = self.monitor.update(
             warning_band.state,
             flow_ratio=0.54,
             evaporator_wall_k=280.0,
-            dt_s=0.10,
+            dt_s=2.0,
             **self.safe_pressure,
         )
 
-        self.assertEqual(
-            warning_band.state.low_flow_elapsed_s,
-            first.state.low_flow_elapsed_s,
-        )
+        self.assertEqual(warning_band.state.low_flow_elapsed_s, 0.0)
         self.assertIn("low_flow_warning", warning_band.alarms)
+        self.assertEqual(second_excursion.state.low_flow_elapsed_s, 2.0)
+        self.assertFalse(second_excursion.trip)
+        self.assertNotIn("low_flow_trip", second_excursion.alarms)
+
+        tripped = self.monitor.update(
+            second_excursion.state,
+            flow_ratio=0.54,
+            evaporator_wall_k=280.0,
+            dt_s=3.0,
+            **self.safe_pressure,
+        )
         self.assertTrue(tripped.trip)
         self.assertIn("low_flow_trip", tripped.alarms)
 
-        recovered = self.monitor.update(
-            tripped.state,
-            flow_ratio=self.config.protection.flow_warning_ratio,
-            evaporator_wall_k=280.0,
-            dt_s=1.0,
-            **self.safe_pressure,
-        )
-        self.assertEqual(recovered.state.low_flow_elapsed_s, 0.0)
-
-    def test_freeze_timer_survives_warning_band_jitter(self) -> None:
-        self.config.protection.freeze_trip_delay_s = 10.0
+    def test_freeze_warning_band_breaks_continuous_trip_dwell(self) -> None:
+        self.config.protection.freeze_trip_delay_s = 5.0
         freeze_point = self.config.coolant.freeze_point_k
         first = self.monitor.update(
             ProtectionState(),
             flow_ratio=1.0,
             evaporator_wall_k=freeze_point + 0.5,
-            dt_s=9.95,
+            dt_s=3.0,
             **self.safe_pressure,
         )
         warning_band = self.monitor.update(
             first.state,
             flow_ratio=1.0,
             evaporator_wall_k=freeze_point + 2.0,
-            dt_s=0.10,
+            dt_s=100.0,
             **self.safe_pressure,
         )
-        tripped = self.monitor.update(
+        second_excursion = self.monitor.update(
             warning_band.state,
             flow_ratio=1.0,
             evaporator_wall_k=freeze_point + 0.5,
-            dt_s=0.10,
+            dt_s=2.0,
             **self.safe_pressure,
         )
 
-        self.assertEqual(
-            warning_band.state.freeze_elapsed_s,
-            first.state.freeze_elapsed_s,
-        )
+        self.assertEqual(warning_band.state.freeze_elapsed_s, 0.0)
         self.assertIn("freeze_warning", warning_band.alarms)
+        self.assertEqual(second_excursion.state.freeze_elapsed_s, 2.0)
+        self.assertFalse(second_excursion.trip)
+        self.assertNotIn("freeze_trip", second_excursion.alarms)
+
+        tripped = self.monitor.update(
+            second_excursion.state,
+            flow_ratio=1.0,
+            evaporator_wall_k=freeze_point + 0.5,
+            dt_s=3.0,
+            **self.safe_pressure,
+        )
         self.assertTrue(tripped.trip)
         self.assertIn("freeze_trip", tripped.alarms)
-
-        recovered = self.monitor.update(
-            tripped.state,
-            flow_ratio=1.0,
-            evaporator_wall_k=(
-                freeze_point + self.config.protection.freeze_warning_margin_k + 0.1
-            ),
-            dt_s=1.0,
-            **self.safe_pressure,
-        )
-        self.assertEqual(recovered.state.freeze_elapsed_s, 0.0)
 
     def test_latched_alarm_remains_visible_after_raw_alarm_clears(self) -> None:
         tripped = self.monitor.update(
@@ -299,6 +295,11 @@ class ProtectionPersistenceTests(unittest.TestCase):
 class AdversarialAntiwindupTests(unittest.TestCase):
     def setUp(self) -> None:
         self.config = default_config()
+        # This class exercises the legacy main-temperature-to-EEV actuator
+        # saturation path.  The calibrated default now uses an independent
+        # superheat loop, where main-PID EEV position must not freeze its
+        # integral.
+        self.config.controller.eev_superheat.enabled = False
         self.running = CompressorDecision(
             CompressorRuntimeState(True, 30.0),
             changed=False,

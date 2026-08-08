@@ -13,7 +13,11 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from liquid_cooling_sim.config import ScenarioId, default_config
+from liquid_cooling_sim.config import (
+    RefrigerationCycleMode,
+    ScenarioId,
+    default_config,
+)
 from liquid_cooling_sim.engine import (
     EventRecord,
     ScenarioSpec,
@@ -21,7 +25,7 @@ from liquid_cooling_sim.engine import (
     SolverDiagnostics,
 )
 from liquid_cooling_sim.export import _run_directory, build_result_archive
-from liquid_cooling_sim.scenarios import ScenarioBatchResult
+from liquid_cooling_sim.scenarios import ScenarioBatchResult, build_scenario_specs
 from liquid_cooling_sim.presets import PresetId, load_preset
 
 
@@ -99,6 +103,11 @@ class ExportTests(unittest.TestCase):
             config = json.loads(package.read("config.json"))
             self.assertEqual(config["schema_version"], 1)
             self.assertEqual(manifest["preset_id"], "default_r134a_meg40")
+            self.assertTrue(manifest["liquid_topology"]["tank_in_loop"])
+            self.assertAlmostEqual(
+                manifest["liquid_topology"]["active_coolant_volume_m3"],
+                0.020,
+            )
             archived_scenario = json.loads(package.read(f"{run_directory}/scenario.json"))
             self.assertEqual(archived_scenario, scenario.model_dump(mode="json"))
             self.assertIsNone(archived_scenario["event_time_s"])
@@ -114,6 +123,130 @@ class ExportTests(unittest.TestCase):
                 manifest["disclaimer"],
                 "未经实测标定，仅用于趋势与控制研究；不作为厂家选型、性能承诺或安全认证依据。",
             )
+
+    def test_manifest_marks_a_partial_scenario_matrix_as_incomplete(self) -> None:
+        config = default_config()
+        expected_specs = build_scenario_specs(
+            config,
+            ScenarioId.COMPRESSOR_LOCKOUT,
+        )
+        first_spec = expected_specs[0]
+        self.assertIsNotNone(first_spec.label)
+        label = first_spec.label
+        _, result = self._sample_batch("sample")
+        partial_batch = ScenarioBatchResult(
+            ScenarioId.COMPRESSOR_LOCKOUT,
+            {label: result},
+            pd.DataFrame({"case": [label], "success": [True]}),
+            {label: first_spec},
+        )
+
+        archive = build_result_archive(config, partial_batch)
+
+        with zipfile.ZipFile(io.BytesIO(archive)) as package:
+            manifest = json.loads(package.read("manifest.json"))
+
+        expected_labels = [spec.label for spec in expected_specs]
+        self.assertEqual(manifest["expected_runs"], expected_labels)
+        self.assertEqual(manifest["completed_runs"], [label])
+        self.assertFalse(manifest["batch_complete"])
+
+    def test_manifest_exposes_direct_loop_topology_and_effective_volume(self) -> None:
+        config = default_config()
+        config.tank.in_loop = False
+        config.tank.direct_loop_volume_m3 = 0.002
+        batch, _ = self._sample_batch("direct")
+        batch.specs["direct"] = batch.specs["direct"].model_copy(
+            update={"tank_volume_multiplier": 2.0}
+        )
+
+        archive = build_result_archive(config, batch)
+
+        with zipfile.ZipFile(io.BytesIO(archive)) as package:
+            manifest = json.loads(package.read("manifest.json"))
+
+        self.assertFalse(manifest["liquid_topology"]["tank_in_loop"])
+        self.assertAlmostEqual(
+            manifest["liquid_topology"]["active_coolant_volume_m3"],
+            0.002,
+        )
+        effective = manifest["effective_liquid_topologies"]["direct"]
+        self.assertFalse(effective["tank_in_loop"])
+        self.assertAlmostEqual(effective["active_coolant_volume_m3"], 0.004)
+        self.assertEqual(effective["active_coolant_ambient_ua_w_k"], 0.0)
+
+    def test_manifest_preserves_advanced_cycle_system_equivalent_scope(self) -> None:
+        config = default_config()
+        config.cycle.mode = RefrigerationCycleMode.CASCADE
+        batch, result = self._sample_batch("cascade")
+        result.summary.update(
+            {
+                "reference_solver_mode": "single_stage",
+                "property_fluid": "R134a",
+                "assumptions": "system-level energy-conserving equivalent",
+                "equivalent_aggregate_states_topology_resolved": False,
+                "equivalent_aggregate_state_basis": "reference-envelope allocation",
+                "cascade_equivalent_total_compressor_power_w": 1200.0,
+            }
+        )
+
+        archive = build_result_archive(config, batch)
+
+        with zipfile.ZipFile(io.BytesIO(archive)) as package:
+            manifest = json.loads(package.read("manifest.json"))
+
+        self.assertEqual(manifest["cycle_architecture"], "cascade")
+        self.assertEqual(
+            manifest["cycle_transient_support_level"],
+            "system_equivalent",
+        )
+        self.assertEqual(
+            manifest["effective_cycle_support_levels"]["cascade"],
+            "system_equivalent",
+        )
+        self.assertIn("系统级能量守恒等效", manifest["cycle_model_boundary"])
+        self.assertIn(
+            "真实压力",
+            manifest["effective_cycle_model_boundaries"]["cascade"],
+        )
+        effective = manifest["effective_cycle_models"]["cascade"]
+        self.assertEqual(
+            effective,
+            {
+                "mode": "cascade",
+                "support_level": "system_equivalent",
+                "boundary": manifest["cycle_model_boundary"],
+                "reference_solver_mode": "single_stage",
+                "property_fluid": "R134a",
+                "assumptions": "system-level energy-conserving equivalent",
+                "aggregate_states_topology_resolved": False,
+                "aggregate_state_basis": "reference-envelope allocation",
+                "equivalent_aggregate_metric_fields": [
+                    "cascade_equivalent_total_compressor_power_w",
+                    "equivalent_aggregate_state_basis",
+                    "equivalent_aggregate_states_topology_resolved",
+                ],
+            },
+        )
+
+    def test_manifest_describes_current_finite_inventory_two_stage_boundary(self) -> None:
+        config = default_config()
+        config.cycle.mode = RefrigerationCycleMode.TWO_STAGE_COMPRESSION
+        batch, _ = self._sample_batch("two-stage")
+
+        archive = build_result_archive(config, batch)
+
+        with zipfile.ZipFile(io.BytesIO(archive)) as package:
+            manifest = json.loads(package.read("manifest.json"))
+
+        boundary = manifest["cycle_model_boundary"]
+        self.assertEqual(manifest["cycle_transient_support_level"], "equivalent")
+        self.assertIn("有限中间控制体", boundary)
+        self.assertIn("质量/能量", boundary)
+        self.assertIn("两级质量流与转速惯性分别计算", boundary)
+        self.assertIn("高压→中压→低压", boundary)
+        self.assertIn("厂家压缩机地图", boundary)
+        self.assertNotIn("零容积代数代理", boundary)
 
     def test_manifest_records_export_environment_and_installed_versions(self) -> None:
         batch, _ = self._sample_batch("metadata")

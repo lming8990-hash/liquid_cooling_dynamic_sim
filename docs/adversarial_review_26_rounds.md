@@ -1,7 +1,7 @@
 # 第一性原理对抗审查：26轮整改与证据
 
 日期：2026-07-17
-对象：液冷系统动态仿真网页工具
+对象：霜衡液冷系统瞬态仿真与控制分析软件
 基线：整改前全量回归 `212 passed，89 subtests passed`。
 
 > 未经实测标定，仅用于趋势与控制研究；不作为厂家选型、性能承诺或安全认证依据。
@@ -20,7 +20,7 @@
 |---:|---|---|---|---|
 | 01 | 温度上升代表制冷需求增大，旧D项却输出负方向。 | 修正测量微分方向；仍保持设定值阶跃无微分冲击。 | `test_rising_temperature_derivative_increases_cooling_demand` | [PNG](../artifacts/adversarial_review/round_01.png) |
 | 02 | NaN比较可能全部为假，从而旁路控制或保护。 | 控制入口finite门禁；安全传感器非有限时不可旁路地触发`sensor_fault`。 | `test_nonfinite_inputs_fail_fast_across_control_entry_points` | [PNG](../artifacts/adversarial_review/round_02.png) |
-| 03 | 低流量/冻结延时在预警带边缘抖动可被反复清零。 | 跳机区累计、预警带保持，只有真正回到安全侧才清零。 | `test_low_flow_timer_survives_warning_band_jitter` | [PNG](../artifacts/adversarial_review/round_03.png) |
+| 03 | 历史“预警带保持计时”会把相隔很久的严格越限片段拼接成一次跳机。 | 当前改为只累计连续严格越限；退回预警带保留预警但清零跳机计时。 | `test_low_flow_warning_band_breaks_continuous_trip_dwell`、`test_freeze_warning_band_breaks_continuous_trip_dwell` | [PNG](../artifacts/adversarial_review/round_03.png) |
 | 04 | 正常一阶执行器跟随不等于硬饱和。 | 抗饱和仅在PID硬限幅、真实阀速率限幅或最小开停锁定时冻结。 | `test_normal_first_order_following_does_not_freeze_integral` | [PNG](../artifacts/adversarial_review/round_04.png) |
 | 05 | 原始报警消失不等于保护锁存已清除。 | 清除延时全程输出`protection_latched`。 | `test_latched_alarm_remains_visible_after_raw_alarm_clears` | [PNG](../artifacts/adversarial_review/round_05.png) |
 | 06 | 阀门满开有效面积不能超过定义的Cv。 | 有效开度改为`leak+(1-leak)×opening`。 | `test_valve_leakage_interpolates_to_but_never_above_full_cv` | [PNG](../artifacts/adversarial_review/round_06.png) |
@@ -39,11 +39,11 @@
 | 19 | 蒸发器热流方向应由温差/UA决定，循环焓差不能覆盖成反向吸热。 | 分区UA分别计算热流方向，正向热流再受循环容量与显式配置容量限制。 | `test_round_19_evaporator_heat_respects_direction_and_capacity` | [PNG](../artifacts/adversarial_review/round_19.png) |
 | 20 | 对外公开的冷凝器流量指数必须影响方程。 | 新增外部流量比，并按`UA∝flow^n`缩放空气侧散热。 | `test_round_20_condenser_external_flow_parameter_changes_rejection` | [PNG](../artifacts/adversarial_review/round_20.png) |
 | 21 | 投影后的漂亮守恒量不能证明投影前轨迹守恒，也不能证明初态稳态。 | 时序和诊断独立输出投影前M/U误差、修正范数、缩放导数；非稳态初态明确报警。 | `test_round_21_projection_and_initialization_are_independently_observable` | [PNG](../artifacts/adversarial_review/round_21.png) |
-| 22 | 数值到达终点不等于启动降温目标达成。 | UI/报告拆成轨迹完整性、场景目标、保护观察、数值质量四维状态。 | `test_startup_goal_is_not_conflated_with_trajectory_completion` | [PNG](../artifacts/adversarial_review/round_22.png) |
+| 22 | 数值到达终点不等于启动降温目标达成。 | 当时先拆成轨迹完整性、场景目标、保护观察、数值质量四维状态；当前版本已追加独立“物理一致性”形成五维。 | `test_startup_goal_is_not_conflated_with_trajectory_completion` | [PNG](../artifacts/adversarial_review/round_22.png) |
 | 23 | 质量/能量误差超限时不得继续给出正常工程判定。 | 质量漂移、能量残差、充注误差和投影前误差进入独立数值否决。 | `test_numerical_quality_failure_downgrades_report` | [PNG](../artifacts/adversarial_review/round_23.png) |
 | 24 | 全局关闭保护必须在运行前而不是报告后提醒。 | 每页红色横幅、运行二次确认、ZIP manifest写入`protection_disabled`。 | `test_global_protection_disable_is_visible_on_every_page_and_requires_confirmation` | [PNG](../artifacts/adversarial_review/round_24.png) |
 | 25 | 场景切换后继续显示旧云图会造成截图错配。 | 旧批次默认隐藏，必须明确确认后才展示。 | `test_scenario_switch_hides_old_batch_until_explicitly_confirmed` | [PNG](../artifacts/adversarial_review/round_25.png) |
-| 26 | 结果没有批次身份就不能复现或可靠转述。 | 固定显示场景、预设/配置哈希、`run_id`、UTC时间和四维可信矩阵。 | `test_result_page_shows_identity_and_four_independent_statuses` | [PNG](../artifacts/adversarial_review/round_26.png) |
+| 26 | 结果没有批次身份就不能复现或可靠转述。 | 固定显示场景、预设/配置哈希、`run_id`、UTC时间；当时的四维可信矩阵已在后续复审扩为五维。 | `test_result_page_shows_identity_and_four_independent_statuses` | [PNG](../artifacts/adversarial_review/round_26.png) |
 
 ## 自动证据
 
@@ -80,6 +80,10 @@
 ## 仍然不能越界声称的事项
 
 1. 当前区段仍是固定维数经验区段；本轮增加了矩阵病态门禁，但没有把它冒充成已完成的真实拓扑切换和物理状态重映射。
-2. 非启动场景现在会量化并显示初态零导数残差；默认合成初态仍可能被判定为“非闭环稳态”，因此阶跃前松弛不会再被隐藏，但真实稳态根求解仍是后续模型工作。
+2. 后续版本已改为按场景语义让负载阶跃、水箱扫描、最小开停时间、PID 对比和低流量工况执行闭环稳态根求解，不再由定速/变速决定；这仍只是集总缩减方程内的数值平衡，不证明真实机组稳态容量。
 3. 180 s通过只证明数值轨迹到达请求终点；是否进入温控带、连续保持300 s、恢复或出现风险由独立“场景目标”状态判断。
-4. 1小时守恒、双锚点容量标定、厂家机组实测拟合、真实EEV过热内环、空间CFD与安全认证仍未完成。
+4. 1小时守恒、双锚点容量标定、厂家机组实测拟合、真实 EEV/传感器动态、空间 CFD 与安全认证仍未完成。
+
+## 后续第一性原理复审
+
+本文件保留 2026-07-17 的 26 轮历史证据与当时测试名称。当前代码又对闭环初始化、解析保持的保护计时、控制周期内高低压/冻结安全根、停机高低侧因果性，以及启动瞬态/持续运行物理门槛进行了追加对抗审查。最新机制、定向测试和剩余欠定边界见[第一性原理对抗复审](first_principles_adversarial_review.md)。

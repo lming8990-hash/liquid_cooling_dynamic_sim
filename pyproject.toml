@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "liquid-cooling-dynamic-sim"
-version = "0.1.0"
+version = "1.0"
 description = "Control-oriented transient liquid-cooling and vapor-compression simulator"
 requires-python = ">=3.12"
 dependencies = [
@@ -13,12 +13,13 @@ dependencies = [
   "scipy>=1.14,<2",
   "CoolProp>=7.2,<9",
   "pydantic>=2.9,<3",
-  "streamlit>=1.40,<2",
+  "streamlit>=1.52,<2",
   "plotly>=5.24,<7",
 ]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]
+docs = ["Pillow>=10,<12", "python-docx>=1.1,<2"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}

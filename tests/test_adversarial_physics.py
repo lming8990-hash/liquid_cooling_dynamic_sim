@@ -2,6 +2,7 @@ import math
 import unittest
 
 import numpy as np
+import pandas as pd
 
 from liquid_cooling_sim.components import (
     CompressorModel,
@@ -11,12 +12,14 @@ from liquid_cooling_sim.components import (
     normalize_zone_fractions,
 )
 from liquid_cooling_sim.config import default_config
+from liquid_cooling_sim.engine import EventRecord
 from liquid_cooling_sim.moving_boundary import (
     InventoryFlows,
     MovingBoundaryModel,
     MovingBoundaryState,
     MovingBoundaryTargets,
 )
+from liquid_cooling_sim.reporting import assess_cycle_physical_plausibility
 
 
 class _FiniteCompressorBackend:
@@ -263,6 +266,304 @@ class AdversarialMovingBoundaryTests(unittest.TestCase):
                 jacobian,
             )
 
+
+class AdversarialCycleInterpretationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = default_config()
+        self.config.controller.eev_superheat.enabled = True
+        self.config.controller.eev_superheat.low_superheat_close_k = 2.0
+
+    def _frame(self, *, sustained_bad: bool = False) -> pd.DataFrame:
+        times = np.arange(0.0, 121.0, 10.0)
+        condenser_outlet = np.full(times.size, self.config.ambient_temperature_k + 5.0)
+        superheat = np.full(times.size, 5.0)
+        condenser_outlet[0] = self.config.ambient_temperature_k - 10.0
+        superheat[0] = 0.1
+        if sustained_bad:
+            condenser_outlet[times >= 60.0] = self.config.ambient_temperature_k - 1.0
+            superheat[times >= 60.0] = 1.0
+        return pd.DataFrame(
+            {
+                "time_s": times,
+                "compressor_path_active": np.ones(times.size, dtype=bool),
+                "condenser_outlet_temperature_k": condenser_outlet,
+                "superheat_k": superheat,
+                "eev_outlet_vapor_quality": np.full(times.size, 0.2),
+                "eev_refrigerant_mass_flow_kg_s": np.full(times.size, 0.01),
+                "condenser_air_heat_w": np.full(times.size, 4000.0),
+            }
+        )
+
+    def test_recovered_startup_excursion_does_not_invalidate_sustained_cycle(self) -> None:
+        assessment = assess_cycle_physical_plausibility(
+            self._frame(),
+            self.config,
+        )
+
+        self.assertTrue(assessment.passed)
+        self.assertEqual(assessment.level, "attention")
+        self.assertTrue(assessment.transient_excursion_recovered)
+        self.assertLess(assessment.transient_minimum_condenser_approach_k, 0.0)
+        self.assertGreater(assessment.sustained_minimum_condenser_approach_k, 0.0)
+        self.assertLess(assessment.transient_minimum_superheat_k, 2.0)
+        self.assertGreater(assessment.sustained_minimum_superheat_k, 2.0)
+        self.assertIn("模型下边界", assessment.status)
+        self.assertIn("不作为精确物理预测", assessment.status)
+
+    def test_condenser_approach_uses_independent_heat_sink_not_tank_ambient(self) -> None:
+        self.config.ambient_temperature_k = 303.15
+        self.config.condenser_sink_temperature_k = 283.15
+        frame = self._frame()
+        frame["condenser_outlet_temperature_k"] = 288.15
+        frame["superheat_k"] = 5.0
+
+        assessment = assess_cycle_physical_plausibility(frame, self.config)
+
+        self.assertTrue(assessment.passed, assessment.status)
+        self.assertAlmostEqual(
+            assessment.sustained_minimum_condenser_approach_k,
+            5.0,
+        )
+
+    def test_recovered_low_superheat_events_survive_sparse_saved_grid(self) -> None:
+        frame = self._frame()
+        frame["condenser_outlet_temperature_k"] = (
+            self.config.ambient_temperature_k + 5.0
+        )
+        frame["superheat_k"] = 5.0
+        events = [
+            EventRecord(
+                1.0,
+                "eev_low_superheat_override",
+                "warning",
+                "低过热度关阀。",
+            ),
+            EventRecord(
+                6.0,
+                "eev_low_superheat_recovered",
+                "info",
+                "低过热度恢复。",
+            ),
+        ]
+
+        assessment = assess_cycle_physical_plausibility(
+            frame,
+            self.config,
+            events=events,
+        )
+
+        self.assertTrue(assessment.passed)
+        self.assertEqual(assessment.level, "attention")
+        self.assertTrue(assessment.transient_excursion_recovered)
+        self.assertGreater(assessment.transient_minimum_superheat_k, 2.0)
+        self.assertIn("低过热度否决/恢复事件已记录", assessment.status)
+
+    def test_condenser_monitor_summary_survives_sparse_saved_grid(self) -> None:
+        frame = self._frame()
+        frame["condenser_outlet_temperature_k"] = (
+            self.config.ambient_temperature_k + 5.0
+        )
+        summary = {
+            "control_event_minimum_condenser_approach_k": -3.0,
+            "control_event_sustained_minimum_condenser_approach_k": 5.0,
+            "control_event_condenser_approach_window_duration_s": 60.0,
+            "control_event_condenser_approach_sustained_probe_count": 61.0,
+            "condenser_approach_violation_seen": True,
+            "condenser_approach_violation_recovered": True,
+            "condenser_approach_violation_active": False,
+        }
+        events = [
+            EventRecord(4.0, "condenser_approach_violation", "warning", "越界"),
+            EventRecord(12.0, "condenser_approach_recovered", "info", "恢复"),
+        ]
+
+        assessment = assess_cycle_physical_plausibility(
+            frame,
+            self.config,
+            events=events,
+            summary=summary,
+        )
+
+        self.assertTrue(assessment.passed)
+        self.assertEqual(assessment.level, "attention")
+        self.assertEqual(assessment.transient_minimum_condenser_approach_k, -3.0)
+        self.assertIn("冷凝端差越界/恢复事件已记录", assessment.status)
+
+    def test_unrecovered_condenser_monitor_violation_is_risk(self) -> None:
+        frame = self._frame()
+        frame["condenser_outlet_temperature_k"] = (
+            self.config.ambient_temperature_k + 5.0
+        )
+        assessment = assess_cycle_physical_plausibility(
+            frame,
+            self.config,
+            events=[
+                EventRecord(
+                    110.0,
+                    "condenser_approach_violation",
+                    "warning",
+                    "越界",
+                )
+            ],
+            summary={
+                "control_event_minimum_condenser_approach_k": -1.0,
+                "control_event_sustained_minimum_condenser_approach_k": -1.0,
+                "control_event_condenser_approach_window_duration_s": 60.0,
+                "control_event_condenser_approach_sustained_probe_count": 61.0,
+                "condenser_approach_violation_seen": True,
+                "condenser_approach_violation_recovered": False,
+                "condenser_approach_violation_active": True,
+            },
+        )
+
+        self.assertFalse(assessment.passed)
+        self.assertEqual(assessment.level, "risk")
+        self.assertIn("冷凝出口—热沉温差", assessment.status)
+
+    def test_condenser_monitor_cannot_replace_sparse_saved_cycle_evidence(self) -> None:
+        frame = self._frame().iloc[[0, -1]].copy()
+        frame["condenser_outlet_temperature_k"] = (
+            self.config.ambient_temperature_k + 5.0
+        )
+
+        assessment = assess_cycle_physical_plausibility(
+            frame,
+            self.config,
+            summary={
+                "control_event_minimum_condenser_approach_k": 5.0,
+                "control_event_sustained_minimum_condenser_approach_k": 5.0,
+                "control_event_condenser_approach_window_duration_s": 60.0,
+                "control_event_condenser_approach_sustained_probe_count": 61.0,
+                "condenser_approach_violation_active": False,
+            },
+        )
+
+        self.assertIsNone(assessment.passed)
+        self.assertEqual(assessment.level, "incomplete")
+        self.assertIn("保存样本不足", assessment.status)
+
+    def test_missing_activity_mask_cannot_be_cast_to_running_and_pass(self) -> None:
+        frame = self._frame()
+        frame["compressor_path_active"] = frame[
+            "compressor_path_active"
+        ].astype(float)
+        frame.loc[3, "compressor_path_active"] = np.nan
+
+        assessment = assess_cycle_physical_plausibility(frame, self.config)
+
+        self.assertIsNone(assessment.passed)
+        self.assertEqual(assessment.level, "attention")
+        self.assertIn("缺失或非二元值", assessment.status)
+
+    def test_prior_segment_low_superheat_event_does_not_poison_latest_segment(self) -> None:
+        frame = self._frame()
+        frame["compressor_path_active"] = frame["time_s"] >= 30.0
+        frame["condenser_outlet_temperature_k"] = (
+            self.config.ambient_temperature_k + 5.0
+        )
+        frame["superheat_k"] = 5.0
+
+        assessment = assess_cycle_physical_plausibility(
+            frame,
+            self.config,
+            events=[
+                EventRecord(
+                    5.0,
+                    "eev_low_superheat_override",
+                    "warning",
+                    "旧运行段低过热度",
+                )
+            ],
+        )
+
+        self.assertTrue(assessment.passed)
+        self.assertNotEqual(assessment.level, "risk")
+
+    def test_saturated_liquid_or_vapor_is_not_counted_as_two_phase_coverage(self) -> None:
+        for quality in (0.0, 1.0):
+            with self.subTest(quality=quality):
+                frame = self._frame()
+                frame["eev_outlet_vapor_quality"] = quality
+
+                assessment = assess_cycle_physical_plausibility(
+                    frame,
+                    self.config,
+                )
+
+                self.assertFalse(assessment.passed)
+                self.assertIn("阀后两相状态覆盖率", assessment.status)
+
+    def test_median_positive_rejection_cannot_hide_repeated_reverse_heat(self) -> None:
+        frame = self._frame()
+        sustained = frame["time_s"] >= 60.0
+        sustained_indices = frame.index[sustained]
+        frame.loc[sustained_indices, "condenser_air_heat_w"] = 4000.0
+        frame.loc[sustained_indices[:2], "condenser_air_heat_w"] = -100.0
+
+        assessment = assess_cycle_physical_plausibility(frame, self.config)
+
+        self.assertGreater(assessment.sustained_condenser_rejection_w, 0.0)
+        self.assertFalse(assessment.passed)
+        self.assertIn("冷凝器对外排热方向", assessment.status)
+
+    def test_missing_rejection_column_cannot_pass_physical_gate(self) -> None:
+        frame = self._frame().drop(columns=["condenser_air_heat_w"])
+
+        assessment = assess_cycle_physical_plausibility(frame, self.config)
+
+        self.assertIsNone(assessment.passed)
+        self.assertEqual(assessment.level, "attention")
+        self.assertIn("condenser_air_heat_w", assessment.status)
+
+    def test_missing_rejection_samples_count_against_sustained_coverage(self) -> None:
+        frame = self._frame()
+        sustained_indices = frame.index[frame["time_s"] >= 60.0]
+        cases = {
+            "all_nan": sustained_indices,
+            "one_nan_below_95_percent": sustained_indices[:1],
+            "only_one_finite": sustained_indices[:-1],
+        }
+        for label, missing_indices in cases.items():
+            with self.subTest(label=label):
+                candidate = frame.copy()
+                candidate.loc[missing_indices, "condenser_air_heat_w"] = np.nan
+
+                assessment = assess_cycle_physical_plausibility(
+                    candidate,
+                    self.config,
+                )
+
+                self.assertFalse(assessment.passed)
+                self.assertEqual(assessment.level, "risk")
+                self.assertIn("冷凝器对外排热方向", assessment.status)
+
+    def test_quality_coverage_ignores_samples_without_positive_eev_flow(self) -> None:
+        frame = self._frame()
+        sustained = frame["time_s"] >= 60.0
+        positive_flow = sustained & ((frame.index % 2) == 0)
+        frame.loc[sustained, "eev_refrigerant_mass_flow_kg_s"] = 0.0
+        frame.loc[positive_flow, "eev_refrigerant_mass_flow_kg_s"] = 0.01
+        frame.loc[sustained, "eev_outlet_vapor_quality"] = np.nan
+        frame.loc[positive_flow, "eev_outlet_vapor_quality"] = 0.2
+
+        assessment = assess_cycle_physical_plausibility(frame, self.config)
+
+        self.assertTrue(assessment.passed)
+        self.assertAlmostEqual(
+            assessment.sustained_two_phase_quality_fraction,
+            1.0,
+        )
+
+    def test_sustained_heat_direction_and_superheat_contradiction_is_rejected(self) -> None:
+        assessment = assess_cycle_physical_plausibility(
+            self._frame(sustained_bad=True),
+            self.config,
+        )
+
+        self.assertFalse(assessment.passed)
+        self.assertEqual(assessment.level, "risk")
+        self.assertIn("冷凝出口—热沉温差", assessment.status)
+        self.assertIn("持续运行过热度", assessment.status)
 
 if __name__ == "__main__":
     unittest.main()

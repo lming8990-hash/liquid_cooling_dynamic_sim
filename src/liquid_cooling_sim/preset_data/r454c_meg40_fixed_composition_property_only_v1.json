@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "cycle": {
+    "mode": "single_stage",
+    "two_stage": {
+      "intermediate_pressure_ratio": 1.0,
+      "intercooler_effectiveness": 0.85,
+      "intercooler_approach_k": 5.0,
+      "high_stage_displacement_ratio": 0.65,
+      "low_stage_efficiency_multiplier": 1.0,
+      "high_stage_efficiency_multiplier": 1.0,
+      "intermediate_volume_m3": 0.0005,
+      "high_to_intermediate_equalization_conductance_kg_s_pa": 4e-9,
+      "intermediate_to_low_equalization_conductance_kg_s_pa": 4e-9,
+      "intermediate_pressure_control_gain": 0.35,
+      "low_stage_speed_ramp_s": 8.0,
+      "high_stage_speed_ramp_s": 8.0
+    },
+    "cascade": {
+      "low_stage_refrigerant_name": "R23",
+      "high_stage_refrigerant_name": "R134a",
+      "cascade_interface_temperature_k": 273.15,
+      "cascade_approach_k": 5.0,
+      "low_stage_charge_kg": 1.0,
+      "high_stage_charge_kg": 1.0
+    },
+    "auto_cascade": {
+      "mixture": {
+        "components": [
+          "R134a",
+          "R23"
+        ],
+        "overall_mass_fractions": [
+          0.55,
+          0.45
+        ],
+        "basis": "mass",
+        "model": "compositional"
+      },
+      "fixed_composition_reference_name": null,
+      "total_charge_kg": 1.2,
+      "phase_separator_volume_m3": 0.002,
+      "phase_separator_efficiency": 0.9,
+      "internal_hx_ua_w_k": 800.0,
+      "internal_hx_wall_capacity_j_k": 12000.0
+    },
+    "economized_vapor_injection": {
+      "intermediate_pressure_ratio": 1.0,
+      "nominal_injection_fraction": 0.15,
+      "flash_tank_volume_m3": 0.0015,
+      "economizer_ua_w_k": 500.0
+    },
+    "parallel_dual_circuit": {
+      "circuit_count": 2,
+      "lead_lag_rotation_s": 3600.0,
+      "per_circuit_charge_kg": 0.8
+    },
+    "transcritical_co2": {
+      "high_side_pressure_setpoint_pa": 9000000.0,
+      "gas_cooler_outlet_approach_k": 5.0,
+      "receiver_volume_m3": 0.002,
+      "ejector_enabled": false
+    }
+  },
+  "refrigerant": {
+    "name": "R454C",
+    "charge_kg": 1.25,
+    "low_line_volume_m3": 0.001,
+    "high_line_volume_m3": 0.0004,
+    "low_pressure_trip_pa": 120000.0,
+    "high_pressure_trip_pa": 3500000.0,
+    "equalization_conductance_kg_s_pa": 2e-9,
+    "running_initial_low_pressure_pa": 600000.0,
+    "running_initial_high_pressure_pa": 1800000.0,
+    "maximum_evaporator_superheat_k": 150.0,
+    "maximum_condenser_subcool_k": 20.0,
+    "minimum_condenser_outlet_approach_k": 0.5,
+    "property_temperature_margin_k": 0.5
+  },
+  "coolant": {
+    "name": "INCOMP::MEG[0.40]",
+    "freeze_point_k": 249.15,
+    "reference_pressure_pa": 200000.0,
+    "fallback_density_kg_m3": 1050.0,
+    "fallback_cp_j_kg_k": 3600.0
+  },
+  "tank": {
+    "in_loop": true,
+    "volume_m3": 0.02,
+    "direct_loop_volume_m3": 0.002,
+    "ambient_ua_w_k": 4.0,
+    "initial_temperature_k": 303.15,
+    "setpoint_k": 293.15
+  },
+  "load": {
+    "rated_power_w": 4000.0,
+    "thermal_capacity_j_k": 180000.0,
+    "coolant_ua_w_k": 1600.0
+  },
+  "pump": {
+    "shutoff_head_m": 80.0,
+    "free_flow_m3_s": 0.0015,
+    "nominal_flow_m3_s": 0.00016666666666666666,
+    "speed_ratio": 1.0,
+    "system_resistance_pa_s2_m6": 29290000000000.0,
+    "flow_time_constant_s": 2.0,
+    "viscosity_resistance_exponent": 0.25
+  },
+  "evaporator": {
+    "refrigerant_volume_m3": 0.006,
+    "wall_capacity_j_k": 14000.0,
+    "ua_single_phase_w_k": 360.0,
+    "ua_two_phase_w_k": 1050.0,
+    "flow_exponent": 0.8,
+    "external_flow_ratio": 0.1,
+    "minimum_zone_fraction": 0.0001
+  },
+  "condenser": {
+    "refrigerant_volume_m3": 0.0018,
+    "wall_capacity_j_k": 22000.0,
+    "ua_single_phase_w_k": 346.5,
+    "ua_two_phase_w_k": 742.5,
+    "flow_exponent": 0.8,
+    "external_flow_ratio": 0.15,
+    "minimum_zone_fraction": 0.0001
+  },
+  "compressor": {
+    "displacement_m3_rev": 0.000038,
+    "speed_rev_s": 50.0,
+    "volumetric_efficiency": 0.76,
+    "isentropic_efficiency": 0.68,
+    "mechanical_efficiency": 0.92,
+    "speed_ramp_s": 8.0,
+    "minimum_speed_fraction": 0.15,
+    "maximum_evaporator_capacity_multiplier": 1.5
+  },
+  "valves": {
+    "eev_flow_coefficient": 1e-6,
+    "hot_gas_flow_coefficient": 4e-8,
+    "leakage_fraction": 0.002,
+    "actuator_time_constant_s": 4.0,
+    "maximum_rate_per_s": 0.12
+  },
+  "controller": {
+    "kp_per_k": 3.0,
+    "ki_per_k_s": 0.05,
+    "kd_s_per_k": 0.2,
+    "derivative_filter_s": 8.0,
+    "deadband_k": 0.1,
+    "compressor_start_error_k": 0.35,
+    "compressor_stop_error_k": -0.15,
+    "min_on_s": 180.0,
+    "min_off_s": 300.0,
+    "control_period_s": 1.0,
+    "heater_max_w": 1200.0,
+    "eev_superheat": {
+      "enabled": true,
+      "setpoint_k": 5.0,
+      "kp_per_k": 0.06,
+      "ki_per_k_s": 0.002,
+      "kd_s_per_k": 0.0,
+      "derivative_filter_s": 5.0,
+      "low_superheat_close_k": 2.0,
+      "low_superheat_reopen_k": 4.0,
+      "minimum_opening": 0.02,
+      "maximum_opening": 1.0,
+      "startup_opening": 0.2,
+      "startup_hold_s": 5.0
+    }
+  },
+  "protection": {
+    "enabled": true,
+    "flow_warning_ratio": 0.7,
+    "flow_trip_ratio": 0.55,
+    "flow_trip_delay_s": 5.0,
+    "freeze_warning_margin_k": 3.0,
+    "freeze_trip_margin_k": 1.0,
+    "freeze_trip_delay_s": 10.0,
+    "restart_clear_delay_s": 30.0
+  },
+  "solver": {
+    "duration_s": 180.0,
+    "output_period_s": 2.0,
+    "rtol": 0.00001,
+    "atol": 1e-7,
+    "max_step_s": 2.0,
+    "method": "BDF",
+    "retry_method": "Radau"
+  },
+  "ambient_temperature_k": 303.15,
+  "condenser_sink_temperature_k": null
+}

@@ -175,9 +175,9 @@ class EngineeringInputIntegrityTests(unittest.TestCase):
 
     def test_precision_profiles_are_centralized_and_custom_is_detected(self) -> None:
         expected = {
-            "快速": (1.0e-5, 1.0e-7, 5.0),
-            "标准": (1.0e-7, 1.0e-9, 2.0),
-            "高精度": (1.0e-8, 1.0e-10, 1.0),
+            "快速": (3.0e-5, 3.0e-7, 5.0),
+            "标准": (1.0e-5, 1.0e-7, 2.0),
+            "高精度": (3.0e-7, 3.0e-9, 1.0),
         }
         self.assertEqual(ui_module.PRECISION_PROFILES, expected)
         for name, triple in expected.items():

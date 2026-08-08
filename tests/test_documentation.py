@@ -46,8 +46,11 @@ class DocumentationTests(unittest.TestCase):
         self.assertIn("没有连续根定位的拓扑切换", equations)
         self.assertIn("没有状态维数变化或区段消失/重建的状态重映射算法", equations)
         self.assertIn("运行形态初值", equations)
-        self.assertIn("不是求解得到的闭环稳态", equations)
-        self.assertIn("普通初始瞬态是预期行为", equations)
+        self.assertIn("有界 `least_squares`", equations)
+        self.assertIn("SLSQP 最小化", equations)
+        self.assertIn("没有证明全局唯一性", equations)
+        self.assertIn("缩放导数无穷范数不超过 `0.02 s⁻¹`", equations)
+        self.assertIn("负载阶跃报告会判为“试验无效”", equations)
 
     def test_status_records_unimplemented_and_unverified_acceptance_boundaries(self) -> None:
         status = read_utf8(STATUS)
@@ -93,13 +96,42 @@ class DocumentationTests(unittest.TestCase):
         self.assertIn("没有获得 1 h 守恒结果", status)
         self.assertNotIn("本任务没有运行 3600 s 高精度性能门槛", status)
 
-    def test_event_semantics_are_documented_without_continuous_root_claims(self) -> None:
+    def test_event_semantics_distinguish_continuous_safety_roots_from_discrete_control(
+        self,
+    ) -> None:
         equations = read_utf8(DOCS / "model_equations.md")
 
         self.assertIn("不增加额外控制更新", equations)
         self.assertIn("成功到达事件时刻后", equations)
-        self.assertIn("保护与开停锁定仍在控制采样点决策", equations)
-        self.assertIn("没有连续根定位的保护或区段模式事件", equations)
+        self.assertIn(
+            "PID、正常开停锁定、低流量延时与预警仍在控制采样点决策",
+            equations,
+        )
+        self.assertIn(
+            "高压、低压与冻结零延时边界在积分段内部使用终止根",
+            equations,
+        )
+        self.assertIn("当前仍没有连续根定位的区段拓扑事件", equations)
+
+    def test_r410a_controls_and_new_steady_state_boundaries_are_current(self) -> None:
+        readme = read_utf8(README)
+        parameters = read_utf8(DOCS / "parameters.md")
+        preset = read_utf8(DOCS / "r410a_preset.md")
+        safety = read_utf8(DOCS / "safety_boundaries.md")
+
+        self.assertIn("R410A 充注量 1.40 kg", preset)
+        self.assertIn("1.0/3.4 MPa", preset)
+        self.assertIn("独立过热度", preset)
+        self.assertIn("低过热关阀/恢复阈值 2/4 ℃", preset)
+        self.assertIn("蒸发器/冷凝器外部流量比分别为 0.10/0.15", preset)
+        self.assertIn("EEV 流量系数 1.2e−6", preset)
+        self.assertIn("`rtol=1e−5`", preset)
+        self.assertIn("`atol=1e−7`", preset)
+        self.assertIn("minimum_condenser_outlet_approach_k", parameters)
+        self.assertIn("负载后新稳态", readme)
+        self.assertIn("短时缓冲抑制", readme + preset + safety)
+        self.assertNotIn("R410A 充注量 1.50 kg", preset)
+        self.assertNotIn("当前没有以过热度为反馈的独立 EEV 闭环", preset)
 
     def test_public_markdown_is_strict_utf8_and_local_links_resolve(self) -> None:
         markdown_files = [README, *sorted(DOCS.glob("*.md"))]

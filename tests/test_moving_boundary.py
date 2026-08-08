@@ -87,6 +87,9 @@ class MovingBoundaryTests(unittest.TestCase):
 
     def test_subcool_cap_respects_backend_temperature_domain(self) -> None:
         config = default_config()
+        # Isolate the backend-domain cap from the calibrated 20 K engineering
+        # cap used by the default R134a preset.
+        config.refrigerant.maximum_condenser_subcool_k = 100.0
         model = MovingBoundaryModel(config, TemperatureBoundedBackend())
         pressure_pa = 1_000_000.0
         saturation_k = model.properties.saturation_temperature(pressure_pa, 0.0)
@@ -250,6 +253,45 @@ class MovingBoundaryTests(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             evaluation.inventory = expected_inventory
 
+    def test_side_split_jacobian_matches_full_inventory_central_difference(self) -> None:
+        states = (
+            self.state,
+            MovingBoundaryState(
+                low_pressure_pa=self.state.low_pressure_pa,
+                high_pressure_pa=self.state.high_pressure_pa,
+                evaporator_two_phase_fraction=0.021,
+                evaporator_superheat_k=self.state.evaporator_superheat_k,
+                condenser_superheat_fraction=0.021,
+                condenser_two_phase_fraction=0.70,
+                condenser_subcool_k=self.state.condenser_subcool_k,
+            ),
+        )
+        for state in states:
+            with self.subTest(state=state):
+                base = state.as_array()
+                legacy = np.empty((4, base.size), dtype=float)
+                for index, value in enumerate(base):
+                    if index in (0, 1):
+                        step = max(abs(value) * 1.0e-5, 10.0)
+                    elif index in (2, 4, 5):
+                        step = 1.0e-6
+                    else:
+                        step = 1.0e-4
+                    upper = base.copy()
+                    lower = base.copy()
+                    upper[index] += step
+                    lower[index] -= step
+                    legacy[:, index] = (
+                        self.model.inventory(
+                            MovingBoundaryState.from_array(upper)
+                        ).conserved_array()
+                        - self.model.inventory(
+                            MovingBoundaryState.from_array(lower)
+                        ).conserved_array()
+                    ) / (2.0 * step)
+
+                np.testing.assert_array_equal(self.model._jacobian(state), legacy)
+
     def test_derivative_drives_zone_fractions_toward_targets(self) -> None:
         targets = MovingBoundaryTargets(0.90, 0.10, 0.75)
         derivative = self.model.derivative(
@@ -283,6 +325,59 @@ class MovingBoundaryTests(unittest.TestCase):
             self.model.mode_signature(self.state),
             "evap:tp+sh|cond:sh+tp+sc",
         )
+
+        zero_magnitude = MovingBoundaryState(
+            self.state.low_pressure_pa,
+            self.state.high_pressure_pa,
+            self.state.evaporator_two_phase_fraction,
+            0.1,
+            self.state.condenser_superheat_fraction,
+            self.state.condenser_two_phase_fraction,
+            0.1,
+        )
+        self.assertEqual(
+            self.model.mode_signature(zero_magnitude),
+            "evap:tp|cond:sh+tp",
+        )
+
+    def test_lower_bound_modes_release_for_inward_derivatives(self) -> None:
+        state = MovingBoundaryState(
+            self.state.low_pressure_pa,
+            self.state.high_pressure_pa,
+            self.state.evaporator_two_phase_fraction,
+            self.state.evaporator_superheat_k,
+            self.state.condenser_superheat_fraction,
+            0.000102,
+            0.101,
+        )
+        flows = InventoryFlows(
+            compressor_kg_s=0.012,
+            compressor_in_h_j_kg=405_000.0,
+            compressor_out_h_j_kg=445_000.0,
+            valve_kg_s=0.010,
+            valve_h_j_kg=245_000.0,
+            hot_gas_kg_s=0.0005,
+            hot_gas_h_j_kg=445_000.0,
+        )
+        derivative = self.model.derivative(
+            state,
+            flows,
+            MovingBoundaryTargets(0.82, 0.18, 0.62),
+            evaporator_heat_w=3500.0,
+            condenser_heat_w=4300.0,
+        )
+
+        self.assertGreater(derivative.condenser_subcool_k, 0.0)
+        self.assertGreater(derivative.condenser_two_phase_fraction, 0.0)
+        residuals = self.model.balance_residuals(
+            state,
+            derivative,
+            flows,
+            evaporator_heat_w=3500.0,
+            condenser_heat_w=4300.0,
+        )
+        self.assertLess(abs(residuals.low_mass_kg_s), 1.0e-8)
+        self.assertLess(abs(residuals.high_mass_kg_s), 1.0e-8)
 
 
 if __name__ == "__main__":

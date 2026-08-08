@@ -6,6 +6,8 @@ from liquid_cooling_sim.controls import (
     CompressorDecision,
     CompressorRuntimeState,
     CompressorStateMachine,
+    EEVSuperheatController,
+    EEVSuperheatState,
     PIDController,
     PIDState,
     ProtectionMonitor,
@@ -19,6 +21,9 @@ from liquid_cooling_sim.controls import (
 class ControlTests(unittest.TestCase):
     def setUp(self) -> None:
         self.config = default_config()
+        # Most tests in this class isolate the legacy main-loop mapping.  Tests
+        # of the independent superheat loop enable it explicitly below.
+        self.config.controller.eev_superheat.enabled = False
 
     def test_pid_freezes_integral_when_positive_output_is_saturated(self) -> None:
         controller = PIDController(self.config.controller)
@@ -96,6 +101,7 @@ class ControlTests(unittest.TestCase):
         self.assertFalse(cleared.trip)
 
     def test_safety_layer_maps_cooling_demand_without_heating_conflict(self) -> None:
+        self.config.compressor.minimum_speed_fraction = 0.15
         outputs = map_temperature_demand(
             normalized_demand=0.8,
             temperature_error_k=2.0,
@@ -107,6 +113,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(outputs.hot_gas_target, 0.0)
         self.assertEqual(outputs.heater_target_w, 0.0)
         self.assertTrue(outputs.compressor_request)
+        self.assertAlmostEqual(outputs.compressor_speed_target, 0.83)
 
     def _constraint_hold(
         self,
@@ -297,6 +304,131 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(sample.protection.state.low_flow_elapsed_s, 3.0)
         self.assertEqual(sample.compressor.state.elapsed_in_state_s, 11.0)
         self.assertTrue(sample.compressor.blocked)
+
+    def test_injected_compressor_request_cannot_override_safety_trip(self) -> None:
+        sample = advance_control_sample(
+            self.config,
+            pid_state=PIDState(
+                previous_measurement_k=self.config.tank.setpoint_k
+            ),
+            compressor_state=CompressorRuntimeState(True, 0.0),
+            protection_state=ProtectionState(),
+            tank_temperature_k=self.config.tank.setpoint_k + 1.0,
+            flow_ratio=1.0,
+            evaporator_wall_k=280.0,
+            low_pressure_pa=300_000.0,
+            high_pressure_pa=self.config.refrigerant.high_pressure_trip_pa,
+            eev_opening=0.5,
+            hot_gas_opening=0.0,
+            heater_output_w=0.0,
+            compressor_speed_fraction=1.0,
+            dt_s=0.0,
+            compressor_request_override=True,
+        )
+
+        self.assertTrue(sample.protection.trip)
+        self.assertFalse(sample.compressor.state.running)
+        self.assertEqual(sample.compressor.reason, "safety_trip")
+        self.assertFalse(sample.actuators.compressor_request)
+
+    def test_independent_eev_opens_for_high_superheat_and_closes_for_low(self) -> None:
+        config = self.config.controller.eev_superheat
+        config.enabled = True
+        controller = EEVSuperheatController(config)
+        state = EEVSuperheatState(
+            pid=PIDState(previous_measurement_k=config.setpoint_k),
+            running_elapsed_s=config.startup_hold_s + 1.0,
+        )
+
+        high = controller.update(
+            10.0,
+            state,
+            1.0,
+            compressor_running=True,
+            safety_trip=False,
+        )
+        self.assertGreater(high.target_opening, config.minimum_opening)
+        self.assertEqual(high.mode, "superheat_pid")
+
+        low = controller.update(
+            config.low_superheat_close_k,
+            high.state,
+            1.0,
+            compressor_running=True,
+            safety_trip=False,
+        )
+        self.assertEqual(low.target_opening, 0.0)
+        self.assertTrue(low.low_superheat_override_active)
+        self.assertTrue(low.integral_held)
+        self.assertEqual(low.mode, "low_superheat_override")
+
+    def test_low_superheat_hysteresis_and_stop_have_final_authority(self) -> None:
+        config = self.config.controller.eev_superheat
+        config.enabled = True
+        controller = EEVSuperheatController(config)
+        initial = EEVSuperheatState(
+            pid=PIDState(previous_measurement_k=config.setpoint_k),
+            running_elapsed_s=config.startup_hold_s + 1.0,
+        )
+        latched = controller.update(
+            config.low_superheat_close_k - 0.1,
+            initial,
+            1.0,
+            compressor_running=True,
+            safety_trip=False,
+        )
+        inside_hysteresis = controller.update(
+            0.5 * (
+                config.low_superheat_close_k + config.low_superheat_reopen_k
+            ),
+            latched.state,
+            1.0,
+            compressor_running=True,
+            safety_trip=False,
+        )
+        self.assertTrue(inside_hysteresis.low_superheat_override_active)
+        self.assertEqual(inside_hysteresis.target_opening, 0.0)
+
+        reopened = controller.update(
+            config.low_superheat_reopen_k + 0.1,
+            inside_hysteresis.state,
+            1.0,
+            compressor_running=True,
+            safety_trip=False,
+        )
+        self.assertFalse(reopened.low_superheat_override_active)
+        self.assertGreaterEqual(reopened.target_opening, config.minimum_opening)
+
+        stopped = controller.update(
+            20.0,
+            reopened.state,
+            1.0,
+            compressor_running=False,
+            safety_trip=False,
+        )
+        self.assertEqual(stopped.target_opening, 0.0)
+        self.assertEqual(stopped.mode, "compressor_stopped")
+
+    def test_independent_eev_rate_limit_does_not_hold_water_pid(self) -> None:
+        self.config.controller.eev_superheat.enabled = True
+        decision = CompressorDecision(
+            CompressorRuntimeState(True, 30.0),
+            changed=False,
+            blocked=False,
+            reason="steady",
+        )
+        self.assertFalse(
+            self._constraint_hold(
+                error_k=2.0,
+                pid_output=0.8,
+                targets=ActuatorTargets(0.95, 0.0, 0.0, True),
+                decision=decision,
+                eev_opening=0.10,
+                hot_gas_opening=0.0,
+                heater_output_w=0.0,
+                compressor_speed_fraction=0.8,
+            )
+        )
 
 
 if __name__ == "__main__":

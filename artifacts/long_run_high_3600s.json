@@ -1,0 +1,15 @@
+﻿{
+    "schema_version":  1,
+    "overall_passed":  false,
+    "numerical_conservation_passed":  null,
+    "startup_goal_passed":  null,
+    "protection_passed":  null,
+    "performance_passed":  false,
+    "status":  "hard_timeout",
+    "precision":  "high",
+    "requested_duration_s":  3600,
+    "timeout_s":  120,
+    "performance_wall_limit_s":  120,
+    "supervisor":  "run_long_run_acceptance.ps1",
+    "note":  "A hard timeout fails only the performance gate; conservation remains undetermined."
+}

@@ -195,4 +195,11 @@ def display_comparison_table(
             displayed["最高高压/bar"] * 100_000.0
         )
         rename_map["最高高压/bar"] = f"最高高压/{units.pressure}"
+    if "压缩机冷媒流量增量/(kg/s)" in displayed:
+        displayed["压缩机冷媒流量增量/(kg/s)"] = units.mass_flow_from_kg_s(
+            displayed["压缩机冷媒流量增量/(kg/s)"]
+        )
+        rename_map["压缩机冷媒流量增量/(kg/s)"] = (
+            f"压缩机冷媒流量增量/({units.mass_flow_axis_label})"
+        )
     return displayed.rename(columns=rename_map)

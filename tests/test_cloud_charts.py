@@ -9,6 +9,7 @@ from liquid_cooling_sim.charts import (
     refrigerant_pressure_cloud_figure,
     thermal_state_cloud_figure,
 )
+from liquid_cooling_sim.config import default_config
 from liquid_cooling_sim.display_units import DisplayUnits
 
 
@@ -72,6 +73,17 @@ class ThermalStateCloudFigureTests(unittest.TestCase):
         self.assertIn("温度=%{z:.2f} °C", trace.hovertemplate)
         self.assertIn("测点=%{y}", trace.hovertemplate)
         self.assertIsNotNone(trace.colorscale)
+
+    def test_direct_loop_uses_supply_temperature_label(self) -> None:
+        config = default_config()
+        config.tank.in_loop = False
+
+        figure = thermal_state_cloud_figure(cloud_frame(), config=config)
+
+        self.assertEqual(
+            list(figure.data[0].y),
+            ["负载实体", "回路供液", "蒸发器最低壁温", "冷凝器平均壁温"],
+        )
 
 
 class RefrigerantPressureCloudFigureTests(unittest.TestCase):
